@@ -177,6 +177,7 @@ Native C++20 · Qt6 · embedded Python 3.11 · single binary · no Node.js, no b
 - **Prices come from your own sources.** Quotes, charts, order books and option chains — for NSE, BSE or any other exchange — are fetched by the terminal on your machine, directly from the source you pick: your broker account, an exchange's public feed, or a provider such as Yahoo Finance, using your own login or API key.
 - **Each source's rules apply to its data.** Exchanges and brokers usually allow their data for your own use only. Showing it publicly or passing it on to others normally needs a licence from the exchange (for NSE, from NSE Data & Analytics). Broker APIs such as Kite Connect are for personal use.
 - **Fincept account features** — sign-in, AI on Fincept credits and, if you switch it on, sync of your own watchlists and portfolios — use Fincept's servers.
+- [SEC EDGAR Filings 10-K and 8-K MCP](https://www.mcpstamp.com/free-servers/sec-edgar-filings-10k-8k-mcp/) - Optional free remote MCP server for querying SEC company filings, CIK records, and recent 10-K or 8-K submissions without an API key.
 
 ---
 
