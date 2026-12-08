@@ -1214,6 +1214,12 @@ fincept_add_test(tst_equity_financials_analytics
     "${PROJECT_SOURCE_DIR}/src/screens/equity_research/EquityFinancialsAnalytics.cpp"
     "${PROJECT_SOURCE_DIR}/src/screens/equity_research/EquityStatementModel.cpp")
 
+# src/trading/brokers/tickerall/TickerAllSymbols.h — pure (Qt Core): MT5/TickerAll
+# symbol normalization, per-account venue derivation, exchange inference, and
+# account-scoped symbol gating (Issue #418).
+fincept_add_test(tst_tickerall_symbols
+    tst_tickerall_symbols.cpp)
+
 # One target that builds every suite and nothing of the app:
 #   cmake --build <build> --target fincept_unit_tests && ctest --test-dir <build>
 # (CI uses this, so a new suite is picked up without touching the workflow.)

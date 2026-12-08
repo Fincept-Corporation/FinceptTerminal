@@ -181,7 +181,7 @@ class EquityTradingScreen : public QWidget, public IGroupLinked, public IStatefu
     // Instruments ready — reloads watchlist/market data for the active account
     // when InstrumentService finishes a load/download for the matching broker.
     void on_instruments_ready(const QString& broker_id);
-
+    void on_account_market_scope_changed(const QString& account_id);
     void refresh_candles();
 
     // DataStreamManager signal handlers (on-demand / one-shot — no hub topic). The

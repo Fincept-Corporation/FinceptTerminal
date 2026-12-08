@@ -17,6 +17,7 @@
 #include "screens/equity_trading/EquityOrderEntry.h"
 #include "storage/repositories/WatchlistRepository.h"
 #include "trading/BrokerRegistry.h"
+#include "trading/AccountManager.h"
 #include "trading/DataStreamManager.h"
 #include "trading/instruments/InstrumentService.h"
 #include "trading/websocket/FyersTickTypes.h"
@@ -177,7 +178,7 @@ void EquityTradingScreen::apply_active_watchlist(bool resubscribe) {
     const QString bid = broker_id_for_focused();
     if (!canonical_mode()) {
         if (auto* b = trading::BrokerRegistry::instance().get(bid)) {
-            broker_exchanges = b->profile().exchanges;
+            broker_exchanges = trading::AccountManager::instance().account_exchanges(focused_account_id_);
             broker_name = b->profile().display_name;
         }
     }
@@ -204,8 +205,7 @@ void EquityTradingScreen::apply_active_watchlist(bool resubscribe) {
                     const QString bsym = inst.symbol.isEmpty()
                                              ? QString()
                                              : fincept::core::instrument::to_broker_symbol(inst, bid, &bex);
-                    if (!bsym.isEmpty() &&
-                        (broker_exchanges.isEmpty() || broker_exchanges.contains(bex, Qt::CaseInsensitive))) {
+                    if (trading::AccountManager::instance().account_allows_symbol(focused_account_id_, bsym, bex)) {
                         screen = bsym;
                         exch = bex;
                     } else {

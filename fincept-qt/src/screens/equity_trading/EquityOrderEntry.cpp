@@ -734,6 +734,24 @@ void EquityOrderEntry::configure_for_broker(const trading::BrokerProfile& profil
     update_cost_preview();
 }
 
+void EquityOrderEntry::set_exchanges(const QStringList& exchanges) {
+    if (exchanges.isEmpty() || !exchange_combo_)
+        return;
+    const QString prev = current_exchange_;
+    {
+        QSignalBlocker block(exchange_combo_);
+        exchange_combo_->clear();
+        for (const auto& ex : exchanges)
+            exchange_combo_->addItem(ex);
+        int idx = exchange_combo_->findText(prev, Qt::MatchFixedString);
+        if (idx < 0)
+            idx = 0;
+        exchange_combo_->setCurrentIndex(idx);
+        current_exchange_ = exchange_combo_->itemText(idx);
+    }
+    sync_price_currency();
+}
+
 void EquityOrderEntry::apply_sl_tp_availability() {
     // Local paper honours SL / TP (OrderMatcher's bracket registry); a broker-routed order
     // only where the adapter transmits them for the selected product. Anywhere else they
@@ -1027,11 +1045,21 @@ void EquityOrderEntry::set_exchange(const QString& exchange) {
     if (symbol_label_)
         symbol_label_->setText(QStringLiteral("%1 · %2").arg(current_symbol_, exchange));
     sync_price_currency();
+    int idx = -1;
     for (int i = 0; i < exchange_combo_->count(); ++i) {
-        if (exchange_combo_->itemText(i) == exchange) {
-            exchange_combo_->setCurrentIndex(i);
+        if (exchange_combo_->itemText(i).compare(exchange, Qt::CaseInsensitive) == 0) {
+            idx = i;
             break;
         }
+    }
+    if (idx < 0 && !exchange.isEmpty()) {
+        QSignalBlocker block(exchange_combo_);
+        exchange_combo_->addItem(exchange);
+        idx = exchange_combo_->count() - 1;
+    }
+    if (idx >= 0) {
+        QSignalBlocker block(exchange_combo_);
+        exchange_combo_->setCurrentIndex(idx);
     }
 }
 

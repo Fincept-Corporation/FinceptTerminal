@@ -120,16 +120,13 @@ void EquityTradingScreen::on_account_changed(const QString& account_id) {
     // The ticket's / watchlist's search marks what this broker cannot trade.
     {
         const QString bid = AccountManager::instance().get_account(account_id).broker_id;
-        QStringList exchanges;
         QString broker_name = bid;
-        if (auto* b = BrokerRegistry::instance().get(bid)) {
-            exchanges = b->profile().exchanges;
+        if (auto* b = BrokerRegistry::instance().get(bid))
             broker_name = b->profile().display_name;
-        }
-        auto filter = [bid, exchanges, broker_name](const fincept::core::instrument::Instrument& inst) {
+        auto filter = [account_id, bid, broker_name](const fincept::core::instrument::Instrument& inst) {
             QString ex;
             const QString bsym = fincept::core::instrument::to_broker_symbol(inst, bid, &ex);
-            if (bsym.isEmpty() || (!exchanges.isEmpty() && !exchanges.contains(ex, Qt::CaseInsensitive)))
+            if (!AccountManager::instance().account_allows_symbol(account_id, bsym, ex))
                 return SymbolBox::RowCheck(SymbolBox::RowState::Marked,
                                            QCoreApplication::translate("EquityTradingScreen", "not tradable on %1")
                                                .arg(broker_name));
@@ -171,6 +168,12 @@ void EquityTradingScreen::on_account_changed(const QString& account_id) {
         selected_exchange_ = prof.default_exchange;
 
         order_entry_->configure_for_broker(prof);
+        const QStringList acct_ex = AccountManager::instance().account_exchanges(account_id);
+        if (!acct_ex.isEmpty()) {
+            order_entry_->set_exchanges(acct_ex);
+            if (!acct_ex.contains(selected_exchange_, Qt::CaseInsensitive))
+                selected_exchange_ = acct_ex.first();
+        }
         order_entry_->set_broker_id(account.broker_id);
         order_entry_->set_account_id(account_id); // margin line reads THIS account's credentials
         watchlist_->set_broker_id(account.broker_id);
@@ -1694,7 +1697,7 @@ QString EquityTradingScreen::pick_account_for_exchanges(const QStringList& match
         auto* b = BrokerRegistry::instance().get(a.broker_id);
         if (!b)
             continue;
-        const QStringList exchanges = b->profile().exchanges;
+        const QStringList exchanges = AccountManager::instance().account_exchanges(a.account_id);
         bool hit = false;
         for (const auto& me : match) {
             if (exchanges.contains(me, Qt::CaseInsensitive)) {

@@ -224,6 +224,14 @@ class IBroker {
         return product_from_broker_str(wire_product);
     }
 
+    // Optional per-account venue/symbol discovery for brokers whose tradable
+    // markets depend on the connected server (e.g. MetaTrader 5). Worker thread
+    // only; default std::nullopt leaves the static BrokerProfile::exchanges in force.
+    virtual std::optional<AccountMarketScope> fetch_account_market_scope(const BrokerCredentials& creds) {
+        Q_UNUSED(creds);
+        return std::nullopt;
+    }
+
     // --- Orders ---
     virtual OrderPlaceResponse place_order(const BrokerCredentials& creds, const UnifiedOrder& order) = 0;
     virtual ApiResponse<QJsonObject> modify_order(const BrokerCredentials& creds, const QString& order_id,

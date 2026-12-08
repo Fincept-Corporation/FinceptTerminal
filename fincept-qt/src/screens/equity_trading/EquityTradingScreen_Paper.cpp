@@ -946,16 +946,14 @@ void EquityTradingScreen::on_symbol_picked(const ci::Instrument& picked) {
         return;
     }
     // A broker account is focused: the broker's own symbol for this listing.
+    // A broker account is focused: the broker's own symbol for this listing.
     const QString bid = broker_id_for_focused();
     QString exch;
     const QString bsym = ci::to_broker_symbol(inst, bid, &exch);
-    QStringList exchanges;
     QString broker_name = bid;
-    if (auto* b = BrokerRegistry::instance().get(bid)) {
-        exchanges = b->profile().exchanges;
+    if (auto* b = BrokerRegistry::instance().get(bid))
         broker_name = b->profile().display_name;
-    }
-    if (bsym.isEmpty() || (!exchanges.isEmpty() && !exchanges.contains(exch, Qt::CaseInsensitive))) {
+    if (!AccountManager::instance().account_allows_symbol(focused_account_id_, bsym, exch)) {
         order_entry_->show_status_message(tr("%1 (%2) is not tradable on %3. Switch to the paper account (no broker) "
                                              "to view and paper-trade it.")
                                               .arg(inst.display.isEmpty() ? inst.symbol : inst.display,
