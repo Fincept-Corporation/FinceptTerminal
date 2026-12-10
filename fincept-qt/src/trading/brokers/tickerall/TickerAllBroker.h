@@ -97,6 +97,7 @@ class TickerAllBroker : public IBroker {
     // Tradeable symbol list for this account, cached for an hour. Mirrors
     // MetaApiBroker::fetch_symbols so the order-form symbol picker can share a path.
     QStringList fetch_symbols(const BrokerCredentials& creds);
+    std::optional<AccountMarketScope> fetch_account_market_scope(const BrokerCredentials& creds) override;
 
   protected:
     QMap<QString, QString> auth_headers(const BrokerCredentials& creds) const override;
@@ -111,6 +112,10 @@ class TickerAllBroker : public IBroker {
         int64_t fetched_at = 0;
     };
     ApiResponse<QJsonObject> account_snapshot(const BrokerCredentials& creds, int max_age_s);
+
+    QStringList cached_symbols_for(const QString& account_id) const;
+    QString resolve_symbol(const QString& account_id, const QString& symbol) const;
+    QString cached_account_currency(const QString& account_id) const;
 
     static QString order_type_for(OrderType type);
     static QString map_timeframe(const QString& resolution);

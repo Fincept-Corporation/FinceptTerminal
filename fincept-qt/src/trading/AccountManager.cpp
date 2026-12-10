@@ -801,6 +801,7 @@ void AccountManager::clear_credentials(const QString& account_id) {
     secure.remove(acct_key(account_id, "refresh_token"));
     secure.remove(acct_key(account_id, "user_id"));
     secure.remove(acct_key(account_id, "additional_data"));
+    clear_account_market_scope(account_id);
 }
 
 void AccountManager::clear_session(const QString& account_id) {
@@ -823,6 +824,7 @@ void AccountManager::clear_session(const QString& account_id) {
         secure.store(acct_key(account_id, "additional_data"),
                      QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)));
     }
+    clear_account_market_scope(account_id);
     LOG_INFO("AccountManager", logf("Broker session token cleared", {{"account", log_mask(account_id)}}));
 }
 
@@ -860,6 +862,65 @@ IBroker* AccountManager::broker_for(const QString& account_id) const {
         broker_id = it->broker_id;
     }
     return BrokerRegistry::instance().get(broker_id);
+}
+
+void AccountManager::set_account_market_scope(const QString& account_id, const AccountMarketScope& scope) {
+    if (account_id.isEmpty())
+        return;
+    bool changed = false;
+    {
+        QMutexLocker lock(&mutex_);
+        const auto it = market_scopes_.constFind(account_id);
+        if (it == market_scopes_.constEnd() || *it != scope) {
+            market_scopes_.insert(account_id, scope);
+            changed = true;
+        }
+    }
+    if (changed)
+        emit account_market_scope_changed(account_id);
+}
+
+void AccountManager::clear_account_market_scope(const QString& account_id) {
+    if (account_id.isEmpty())
+        return;
+    bool removed = false;
+    {
+        QMutexLocker lock(&mutex_);
+        removed = (market_scopes_.remove(account_id) > 0);
+    }
+    if (removed)
+        emit account_market_scope_changed(account_id);
+}
+
+QStringList AccountManager::account_exchanges(const QString& account_id) const {
+    {
+        QMutexLocker lock(&mutex_);
+        const auto it = market_scopes_.constFind(account_id);
+        if (it != market_scopes_.constEnd() && !it->exchanges.isEmpty())
+            return it->exchanges;
+    }
+    if (IBroker* b = broker_for(account_id))
+        return b->profile().exchanges;
+    return {};
+}
+
+bool AccountManager::account_allows_symbol(const QString& account_id, const QString& broker_symbol,
+                                           const QString& exchange) const {
+    const QString sym = broker_symbol.trimmed();
+    if (sym.isEmpty())
+        return false;
+    {
+        QMutexLocker lock(&mutex_);
+        const auto it = market_scopes_.constFind(account_id);
+        if (it != market_scopes_.constEnd()) {
+            if (it->has_catalog)
+                return it->symbols_upper.contains(sym.toUpper());
+            if (!it->exchanges.isEmpty())
+                return it->exchanges.contains(exchange, Qt::CaseInsensitive);
+        }
+    }
+    const QStringList exchanges = account_exchanges(account_id);
+    return exchanges.isEmpty() || exchanges.contains(exchange, Qt::CaseInsensitive);
 }
 
 // ── Live session monitoring ─────────────────────────────────────────────────

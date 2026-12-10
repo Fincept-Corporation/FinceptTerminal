@@ -31,7 +31,7 @@ class EquityOrderEntry : public QWidget {
 
     // Called when broker changes — rebuilds product/exchange combos, resets state
     void configure_for_broker(const trading::BrokerProfile& profile);
-
+    void set_exchanges(const QStringList& exchanges);
     // Available cash / margin. `currency` = ISO code of `balance` (the account's);
     // empty keeps the one already known (broker profile, or the built-in paper
     // account's from set_builtin_mode()).

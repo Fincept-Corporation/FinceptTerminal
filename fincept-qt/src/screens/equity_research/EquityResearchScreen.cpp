@@ -193,6 +193,8 @@ EquityResearchScreen::EquityResearchScreen(QWidget* parent) : QWidget(parent) {
     connect(&am, &trading::AccountManager::account_added, this, [this](const QString&) { update_trade_buttons(); });
     connect(&am, &trading::AccountManager::account_removed, this, [this](const QString&) { update_trade_buttons(); });
     connect(&am, &trading::AccountManager::account_updated, this, [this](const QString&) { update_trade_buttons(); });
+    connect(&am, &trading::AccountManager::account_market_scope_changed, this,
+        [this](const QString&) { update_trade_buttons(); });
 
     // "Load this symbol" requests from elsewhere in the app (command bar search).
     // Peer list pushed by the set_research_peers tool. Queued so a symbol opened in the
@@ -1318,7 +1320,7 @@ static bool er_any_usable_broker_trades(const QStringList& match_exchanges) {
         auto* b = trading::BrokerRegistry::instance().get(a.broker_id);
         if (!b)
             continue;
-        const QStringList exchanges = b->profile().exchanges;
+        const QStringList exchanges = trading::AccountManager::instance().account_exchanges(a.account_id);
         for (const auto& me : match_exchanges)
             if (exchanges.contains(me, Qt::CaseInsensitive))
                 return true;

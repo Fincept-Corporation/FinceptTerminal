@@ -87,6 +87,13 @@ class AccountManager : public QObject {
     // --- Convenience ---
     IBroker* broker_for(const QString& account_id) const;
 
+    // Per-account runtime market scope (in-memory only; falls back to broker profile).
+    void set_account_market_scope(const QString& account_id, const AccountMarketScope& scope);
+    void clear_account_market_scope(const QString& account_id);
+    QStringList account_exchanges(const QString& account_id) const;
+    bool account_allows_symbol(const QString& account_id, const QString& broker_symbol,
+                               const QString& exchange) const;
+
     // --- Live session monitoring ---
     // Starts a periodic background sweep that pings each active account's broker
     // to confirm its token is still valid, silently refreshing (or marking
@@ -114,6 +121,7 @@ class AccountManager : public QObject {
     void connection_state_changed(const QString& account_id, ConnectionState state);
     // The built-in paper account was reset onto a new portfolio.
     void builtin_paper_reset(const QString& portfolio_id);
+    void account_market_scope_changed(const QString& account_id);
 
   private:
     AccountManager();
@@ -126,6 +134,8 @@ class AccountManager : public QObject {
     void note_credential_read(const QString& account_id, const QString& failure) const;
 
     QHash<QString, BrokerAccount> accounts_;
+
+    QHash<QString, AccountMarketScope> market_scopes_;
     // Accounts whose stored credentials could not be read, with the state they had
     // before so it can be put back once a read succeeds (guarded by mutex_).
     struct CredReadFailure {

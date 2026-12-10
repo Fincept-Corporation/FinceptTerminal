@@ -1,5 +1,5 @@
 #include "trading/brokers/tickerall/TickerAllBroker.h"
-
+#include "trading/brokers/tickerall/TickerAllSymbols.h"
 #include "trading/brokers/BrokerHttp.h"
 #include "trading/brokers/BrokerModifyFields.h"
 
@@ -59,7 +59,22 @@ inline QString ticket_str(const QJsonValue& v) {
 using tickerall_detail::now_ts;
 using tickerall_detail::parse_dt;
 using tickerall_detail::ticket_str;
+QStringList TickerAllBroker::cached_symbols_for(const QString& account_id) const {
+    QMutexLocker lock(&symbol_mutex_);
+    return symbol_cache_.value(account_id);
+}
 
+QString TickerAllBroker::resolve_symbol(const QString& account_id, const QString& symbol) const {
+    return tickerall::normalize_symbol(symbol, cached_symbols_for(account_id));
+}
+
+QString TickerAllBroker::cached_account_currency(const QString& account_id) const {
+    QMutexLocker lock(&snapshot_mutex_);
+    const auto it = snapshot_cache_.constFind(account_id);
+    if (it == snapshot_cache_.constEnd())
+        return {};
+    return it->payload.value("account").toObject().value("currency").toString();
+}
 // ── Auth headers ─────────────────────────────────────────────────────────────
 
 QMap<QString, QString> TickerAllBroker::auth_headers(const BrokerCredentials& creds) const {
@@ -284,7 +299,7 @@ OrderPlaceResponse TickerAllBroker::place_order(const BrokerCredentials& creds, 
 
     QJsonObject body;
     body["type"] = order_type_for(order.order_type);
-    body["symbol"] = order.symbol;
+    body["symbol"] = resolve_symbol(account_id, order.symbol);
     body["side"] = (order.side == OrderSide::Buy) ? QStringLiteral("BUY") : QStringLiteral("SELL");
     body["volume"] = order.quantity;
 
@@ -398,13 +413,14 @@ ApiResponse<QVector<BrokerOrderInfo>> TickerAllBroker::get_orders(const BrokerCr
 
     QVector<BrokerOrderInfo> orders;
     orders.reserve(arr.size());
+    const QString account_ccy = cached_account_currency(account_id);
 
     for (const auto& item : arr) {
         const auto o = item.toObject();
         BrokerOrderInfo info;
         info.order_id = ticket_str(o.value("ticket"));
         info.symbol = o.value("symbol").toString();
-        info.exchange = QStringLiteral("FOREX");
+        info.exchange = tickerall::infer_exchange(info.symbol, account_ccy);
         info.side = (o.value("side").toString().compare("BUY", Qt::CaseInsensitive) == 0) ? "buy" : "sell";
 
         const QString ot = o.value("orderType").toString().toUpper();
@@ -473,12 +489,13 @@ ApiResponse<QVector<BrokerPosition>> TickerAllBroker::get_positions(const Broker
 
     QVector<BrokerPosition> positions;
     positions.reserve(arr.size());
+    const QString account_ccy = snap.data->value("account").toObject().value("currency").toString();
 
     for (const auto& item : arr) {
         const auto p = item.toObject();
         BrokerPosition pos;
         pos.symbol = p.value("symbol").toString();
-        pos.exchange = QStringLiteral("FOREX");
+        pos.exchange = tickerall::infer_exchange(pos.symbol, account_ccy);
         pos.product_type = QStringLiteral("MARGIN");
         pos.side = (p.value("side").toString().compare("BUY", Qt::CaseInsensitive) == 0) ? "long" : "short";
         pos.quantity = p.value("volume").toDouble();
@@ -591,7 +608,10 @@ ApiResponse<QVector<BrokerQuote>> TickerAllBroker::get_quotes(const BrokerCreden
         BrokerQuote q;
         q.symbol = sym;
 
-        const auto held = live_positions.constFind(sym);
+        const QString broker_sym = resolve_symbol(account_id, sym);
+        auto held = live_positions.constFind(broker_sym);
+        if (held == live_positions.constEnd() && broker_sym != sym)
+            held = live_positions.constFind(sym);
         if (held != live_positions.constEnd()) {
             const double px = held->value("currentPrice").toDouble();
             q.ltp = px;
@@ -606,7 +626,7 @@ ApiResponse<QVector<BrokerQuote>> TickerAllBroker::get_quotes(const BrokerCreden
         }
 
         QUrlQuery cq;
-        cq.addQueryItem(QStringLiteral("symbol"), sym);
+        cq.addQueryItem(QStringLiteral("symbol"), broker_sym);
         cq.addQueryItem(QStringLiteral("count"), QStringLiteral("1"));
         cq.addQueryItem(QStringLiteral("timeframe"), QStringLiteral("M1"));
         const QString url =
@@ -661,7 +681,7 @@ ApiResponse<QVector<BrokerCandle>> TickerAllBroker::get_history(const BrokerCred
     const QString tf = map_timeframe(resolution);
 
     QUrlQuery q;
-    q.addQueryItem(QStringLiteral("symbol"), symbol);
+    q.addQueryItem(QStringLiteral("symbol"), resolve_symbol(account_id, symbol));
     q.addQueryItem(QStringLiteral("timeframe"), tf);
 
     // The endpoint takes exactly one of: hours, count, or a from+to pair. Prefer
@@ -750,5 +770,32 @@ QStringList TickerAllBroker::fetch_symbols(const BrokerCredentials& creds) {
 
     return symbols;
 }
+std::optional<AccountMarketScope> TickerAllBroker::fetch_account_market_scope(const BrokerCredentials& creds) {
+    const QString account_id = creds.access_token;
+    if (account_id.isEmpty())
+        return std::nullopt;
 
+    QString currency = cached_account_currency(account_id);
+    if (currency.isEmpty()) {
+        auto snap = account_snapshot(creds, /*max_age_s=*/2);
+        if (snap.success)
+            currency = snap.data->value("account").toObject().value("currency").toString();
+    }
+
+    const QStringList symbols = fetch_symbols(creds);
+    if (currency.isEmpty() && symbols.isEmpty())
+        return std::nullopt;
+
+    AccountMarketScope scope;
+    scope.currency = currency;
+    scope.exchanges = tickerall::derive_account_exchanges(currency, symbols, profile().exchanges);
+    scope.has_catalog = !symbols.isEmpty();
+    scope.symbols_upper.reserve(symbols.size());
+    for (const QString& sym : symbols) {
+        const QString up = sym.trimmed().toUpper();
+        if (!up.isEmpty())
+            scope.symbols_upper.insert(up);
+    }
+    return scope;
+}
 } // namespace fincept::trading

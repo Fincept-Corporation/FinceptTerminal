@@ -1,4 +1,5 @@
 #pragma once
+#include <QSet>
 // Trading Types — shared data types for paper trading, brokers, and exchange services.
 // Qt-adapted port from the ImGui codebase (portfolio_types.h + broker_types.h + exchange_service types).
 
@@ -962,6 +963,22 @@ struct SplitOrderResult {
     int total_quantity_placed = 0;
     int chunks_successful = 0;
     int chunks_failed = 0;
+};
+
+// Per-account runtime venue/symbol capabilities discovered from the connected
+// broker session (used by multi-market bridges like MT5/TickerAll where each
+// account's server determines which exchanges and symbols exist).
+struct AccountMarketScope {
+    QStringList exchanges;
+    QSet<QString> symbols_upper;
+    QString currency;
+    bool has_catalog = false;
+
+    bool operator==(const AccountMarketScope& other) const {
+        return exchanges == other.exchanges && symbols_upper == other.symbols_upper &&
+               currency == other.currency && has_catalog == other.has_catalog;
+    }
+    bool operator!=(const AccountMarketScope& other) const { return !(*this == other); }
 };
 
 } // namespace fincept::trading

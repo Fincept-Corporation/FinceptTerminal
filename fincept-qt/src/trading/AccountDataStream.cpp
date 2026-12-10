@@ -571,6 +571,14 @@ void AccountDataStream::async_fetch_funds() {
                 emit self->funds_updated(acct_id, data);
             },
             Qt::QueuedConnection);
+        if (auto scope = broker->fetch_account_market_scope(creds)) {
+            QMetaObject::invokeMethod(
+                &AccountManager::instance(),
+                [acct_id, scope = std::move(*scope)]() {
+                    AccountManager::instance().set_account_market_scope(acct_id, scope);
+                },
+                Qt::QueuedConnection);
+        }
     });
 }
 

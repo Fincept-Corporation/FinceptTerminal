@@ -948,6 +948,44 @@ void EquityTradingScreen::on_instruments_ready(const QString& broker_id) {
         hub_subscribe_streaming();
 }
 
+void EquityTradingScreen::on_account_market_scope_changed(const QString& account_id) {
+    if (account_id.isEmpty() || account_id != focused_account_id_ || focused_is_builtin())
+        return;
+
+    auto& am = AccountManager::instance();
+    const QStringList exchanges = am.account_exchanges(account_id);
+    if (!exchanges.isEmpty())
+        order_entry_->set_exchanges(exchanges);
+
+    load_watchlists();
+
+    const bool current_ok = am.account_allows_symbol(account_id, selected_symbol_, selected_exchange_);
+    if (!current_ok) {
+        for (const QString& sym : watchlist_symbols_) {
+            if (!row_block_reason_.contains(sym)) {
+                const QString ex = watchlist_exchanges_.value(sym, exchanges.value(0));
+                if (!ex.isEmpty() && ex != selected_exchange_) {
+                    selected_exchange_ = ex;
+                    order_entry_->set_exchange(ex);
+                }
+                on_symbol_selected(sym);
+                return;
+            }
+        }
+    } else if (!exchanges.isEmpty() && !exchanges.contains(selected_exchange_, Qt::CaseInsensitive)) {
+        selected_exchange_ = exchanges.first();
+        order_entry_->set_exchange(selected_exchange_);
+        auto* broker = am.broker_for(account_id);
+        ticker_bar_->set_currency(
+            exchange_currency(selected_exchange_, broker ? broker->profile().currency : QString()));
+    }
+
+    if (auto* stream = DataStreamManager::instance().stream_for(account_id)) {
+        stream->set_selected_symbol(selected_symbol_, selected_exchange_);
+        stream->subscribe_symbols(QStringLiteral("equity:watchlist"), stream_symbols());
+    }
+}
+
 void EquityTradingScreen::connect_data_stream_signals() {
     auto& dsm = DataStreamManager::instance();
     // Streaming data (quotes, positions, holdings, orders, funds) now comes
@@ -994,6 +1032,8 @@ void EquityTradingScreen::connect_data_stream_signals() {
     auto& am = AccountManager::instance();
     connect(&am, &AccountManager::connection_state_changed, this,
             [this](const QString&, ConnectionState) { schedule_market_feed_sync(); });
+    connect(&am, &AccountManager::account_market_scope_changed, this,
+        &EquityTradingScreen::on_account_market_scope_changed);
     connect(&am, &AccountManager::credentials_changed, this, [this](const QString& account_id) {
         schedule_market_feed_sync();
         // A connect that completes after the ACCOUNTS dialog was closed never delivers the
@@ -1403,8 +1443,7 @@ void EquityTradingScreen::on_group_symbol_changed(const SymbolRef& ref) {
     QStringList exchanges;
     if (!focused_account_id_.isEmpty()) {
         broker_id = AccountManager::instance().get_account(focused_account_id_).broker_id;
-        if (auto* broker = BrokerRegistry::instance().get(broker_id))
-            exchanges = broker->profile().exchanges;
+        exchanges = AccountManager::instance().account_exchanges(focused_account_id_);
     }
     if (eq_link_symbol_untradeable(ref, broker_id, exchanges)) {
         LOG_INFO(TAG, QString("Ignoring linked symbol %1 (%2) — not tradable on the focused broker %3")
