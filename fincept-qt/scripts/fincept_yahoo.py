@@ -619,6 +619,22 @@ def _forget_crumb():
         pass
 
 
+def _cookie_lock():
+    return _FileLock(os.path.join(cache_root(), "cookie.lock"), timeout=30.0)
+
+
+def _get_cookie_and_crumb_locked(data, timeout=30):
+    # Serialize yfinance's SQLite cookie DB writes across concurrent processes
+    # so parallel workers don't collide on UNIQUE constraint failed: _cookieschema.strategy.
+    lock = _cookie_lock()
+    got = lock.acquire()
+    try:
+        return data._get_cookie_and_crumb(timeout)
+    finally:
+        if got:
+            lock.release()
+
+
 def _make_request(self, url, request_method, body=None, params=None, timeout=30):
     """yfinance 0.2.66 YfData._make_request, with three changes:
       * only 401 / 403 (a rejected cookie or crumb) switch the cookie strategy and retry once -
@@ -631,7 +647,7 @@ def _make_request(self, url, request_method, body=None, params=None, timeout=30)
         params = {}
     if "crumb" in params:
         raise Exception("Don't manually add 'crumb' to params dict, let data.py handle it")
-    crumb, strategy = self._get_cookie_and_crumb()
+    crumb, strategy = _get_cookie_and_crumb_locked(self, timeout)
     request_args = {"url": url, "params": {**params, **({"crumb": crumb} if crumb is not None else {})},
                     "timeout": timeout}
     if body:
@@ -643,7 +659,7 @@ def _make_request(self, url, request_method, body=None, params=None, timeout=30)
     if code in (401, 403):
         _forget_crumb()
         self._set_cookie_strategy("csrf" if strategy == "basic" else "basic")
-        crumb, strategy = self._get_cookie_and_crumb(timeout)
+        crumb, strategy = _get_cookie_and_crumb_locked(self, timeout)
         request_args["params"]["crumb"] = crumb
         response = request_method(**request_args)
         if response.status_code == 429:
