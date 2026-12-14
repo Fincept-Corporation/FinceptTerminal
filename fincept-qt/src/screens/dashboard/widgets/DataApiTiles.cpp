@@ -522,7 +522,7 @@ void VolatilityWidget::subscribe_quotes() {
                                          {"^VIX3M", tr("VIX 3-month")}, {"^VIX6M", tr("VIX 6-month")},
                                          {"^VVIX", tr("VVIX (vol of VIX)")}, {"^INDIAVIX", tr("India VIX")}};
     for (const auto& s : syms)
-        entries.append({s, labels.value(s, s), {}});
+        entries.append(QuoteGridEntry{s, labels.value(s, s), {}});
     grid_->set_entries(entries);
     auto& hub = datahub::DataHub::instance();
     hub.unsubscribe(this);

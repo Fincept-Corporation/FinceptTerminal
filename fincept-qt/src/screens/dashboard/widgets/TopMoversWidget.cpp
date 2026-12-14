@@ -208,14 +208,14 @@ QDialog* TopMoversWidget::make_config_dialog(QWidget* parent) {
     QVector<QuoteGridEntry> current;
     const QStringList base = list_mode_ ? symbols_ : tile_profile(region_pin_).movers;
     for (const auto& s : base)
-        current.append({s, {}, {}});
+        current.append(QuoteGridEntry{s, {}, {}});
     auto* dlg = new SymbolListDialog(tr("Movers universe — your own list, or Region defaults for the region's "
                                         "large-cap screener"),
                                      current,
                                      [pin = region_pin_]() {
                                          QVector<QuoteGridEntry> d;
                                          for (const auto& s : tile_profile(pin).movers)
-                                             d.append({s, {}, {}});
+                                             d.append(QuoteGridEntry{s, {}, {}});
                                          return d;
                                      },
                                      parent, 100);
