@@ -1,6 +1,7 @@
 #include "screens/derivatives/DerivBookPage.h"
 
 #include "core/logging/Logger.h"
+#include "datahub/DataHub.h"
 #include "services/markets/MarketDataService.h"
 #include "services/options/CurveDataService.h"
 #include "services/options/DerivBookStore.h"
@@ -1394,32 +1395,84 @@ void DerivBookPage::fetch_quote_keys(const QStringList& keys) {
     }
     const QString item = in_flight_;
     QPointer<DerivBookPage> self(this);
-    services::MarketDataService::instance().fetch_quotes(syms, [self, keys, item](bool ok, QVector<services::QuoteData> quotes) {
+    struct BatchState {
+        int remaining = 0;
+        QVector<bool> settled;
+        QPointer<QObject> guard;
+    };
+    auto state = std::make_shared<BatchState>();
+    state->remaining = keys.size();
+    state->settled.fill(false, keys.size());
+    auto* guard = new QObject(this);
+    state->guard = guard;
+
+    auto finish_if_done = [self, item, state]() {
+        if (state->remaining > 0)
+            return;
+        if (state->guard) {
+            datahub::DataHub::instance().unsubscribe(state->guard);
+            state->guard->deleteLater();
+        }
         if (!self || self->in_flight_ != item)
             return;
-        for (int i = 0; i < keys.size(); ++i) {
-            const services::QuoteData* hit = nullptr;
-            for (const auto& q : quotes)
-                if (bk::underlying_key(q.symbol) == keys[i] && q.price > 0)
-                    hit = &q;
-            if (!hit && quotes.size() == keys.size() && quotes[i].price > 0)
-                hit = &quotes[i];
-            if (ok && hit) {
-                bk::UnderlyingQuote& u = self->market_.underlyings[keys[i]];
-                u.spot = hit->price;
-                u.as_of = hit->market_time > 0 ? QDateTime::fromSecsSinceEpoch(hit->market_time, QTimeZone::UTC)
-                                               : QDateTime::currentDateTimeUtc();
-                u.source = DerivBookPage::tr("delayed quote");
-                self->failures_.remove(keys[i]);
-            } else {
-                self->failures_.insert(keys[i], DerivBookPage::tr("no price found"));
-            }
-        }
         self->in_flight_.clear();
         self->schedule_revalue();
         self->update_status();
         self->pump();
-    });
+    };
+
+    auto settle = [self, keys, item, state, finish_if_done](int idx, const services::QuoteData* hit) {
+        if (state->settled[idx])
+            return;
+        state->settled[idx] = true;
+        --state->remaining;
+        if (self && self->in_flight_ == item) {
+            if (hit && hit->price > 0) {
+                bk::UnderlyingQuote& u = self->market_.underlyings[keys[idx]];
+                u.spot = hit->price;
+                u.as_of = hit->market_time > 0 ? QDateTime::fromSecsSinceEpoch(hit->market_time, QTimeZone::UTC)
+                                               : QDateTime::currentDateTimeUtc();
+                u.source = DerivBookPage::tr("delayed quote");
+                self->failures_.remove(keys[idx]);
+            } else {
+                self->failures_.insert(keys[idx], DerivBookPage::tr("no price found"));
+            }
+        }
+        finish_if_done();
+    };
+
+    auto& hub = datahub::DataHub::instance();
+    for (int i = 0; i < keys.size(); ++i) {
+        const QString topic = services::MarketDataService::quote_topic(syms[i]);
+        if (const QVariant cached = hub.peek(topic); cached.canConvert<services::QuoteData>()) {
+            const auto q = cached.value<services::QuoteData>();
+            settle(i, &q);
+            continue;
+        }
+        hub.subscribe(guard, topic, [i, topic, state, settle](const QVariant& v) {
+            if (!v.canConvert<services::QuoteData>())
+                return;
+            const auto q = v.value<services::QuoteData>();
+            if (state->guard) {
+                auto& h = datahub::DataHub::instance();
+                h.unsubscribe(state->guard, topic);
+                h.unsubscribe_errors(state->guard, topic);
+            }
+            settle(i, &q);
+        });
+        if (!state->settled[i]) {
+            hub.subscribe_errors(guard, topic, [i, topic, state, settle](const QString&) {
+                if (state->guard) {
+                    auto& h = datahub::DataHub::instance();
+                    h.unsubscribe(state->guard, topic);
+                    h.unsubscribe_errors(state->guard, topic);
+                }
+                settle(i, nullptr);
+            });
+        }
+    }
+    if (keys.isEmpty())
+        finish_if_done();
 }
 
 void DerivBookPage::fetch_future_root(const QString& root, bool force) {
