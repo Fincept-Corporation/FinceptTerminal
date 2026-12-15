@@ -5,8 +5,8 @@
 
 #include "core/instrument/Instrument.h"
 #include "core/logging/Logger.h"
-#include "services/company_snapshot/CompanySnapshotService.h"
 #include "datahub/DataHub.h"
+#include "services/company_snapshot/CompanySnapshotService.h"
 #include "services/markets/MarketDataService.h"
 #include "services/options/CurveDataService.h"
 #include "services/options/FreeOptionChainService.h"
@@ -1032,9 +1032,9 @@ void DerivPricerPage::on_symbol_picked(const core::instrument::Instrument& inst)
         QString when;
         if (q.market_time > 0)
             when = QDateTime::fromSecsSinceEpoch(q.market_time).toString(QStringLiteral("d MMM HH:mm"));
-        self->set_market_status(tr("%1 spot %2 %3%4 (delayed quote)")
-                                    .arg(sym, num(q.price, 2), self->market_ccy_,
-                                         when.isEmpty() ? QString() : tr(" as of %1").arg(when)));
+        self->set_market_status(
+            tr("%1 spot %2 %3%4 (delayed quote)")
+                .arg(sym, num(q.price, 2), self->market_ccy_, when.isEmpty() ? QString() : tr(" as of %1").arg(when)));
         self->apply_rate_for_tenor();
     };
     const QString topic = services::MarketDataService::quote_topic(sym);
