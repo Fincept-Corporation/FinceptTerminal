@@ -5,6 +5,7 @@
 
 #include "core/instrument/Instrument.h"
 #include "core/logging/Logger.h"
+#include "datahub/DataHub.h"
 #include "services/company_snapshot/CompanySnapshotService.h"
 #include "services/markets/MarketDataService.h"
 #include "services/options/CurveDataService.h"
@@ -1018,29 +1019,57 @@ void DerivPricerPage::on_symbol_picked(const core::instrument::Instrument& inst)
     market_ccy_ = inst.currency.isEmpty() ? QStringLiteral("USD") : inst.currency;
     set_market_status(tr("Fetching price for %1…").arg(inst.display.isEmpty() ? sym : inst.display));
     QPointer<DerivPricerPage> self(this);
-    services::MarketDataService::instance().fetch_quotes(
-        {sym}, [self, sym](bool ok, QVector<services::QuoteData> quotes) {
-            if (!self || self->market_symbol_ != sym)
-                return;
-            const services::QuoteData* q = nullptr;
-            for (const auto& x : quotes)
-                if (x.price > 0)
-                    q = &x;
-            if (!ok || !q) {
-                self->set_market_status(tr("No price found for %1 - type the spot yourself.").arg(sym), true);
-                return;
+    auto apply_quote = [self, sym](const services::QuoteData& q) {
+        if (!self || self->market_symbol_ != sym)
+            return;
+        if (q.price <= 0) {
+            self->set_market_status(tr("No price found for %1 - type the spot yourself.").arg(sym), true);
+            return;
+        }
+        self->opt_spot_->setValue(q.price);
+        if (!q.currency.isEmpty())
+            self->market_ccy_ = q.currency;
+        QString when;
+        if (q.market_time > 0)
+            when = QDateTime::fromSecsSinceEpoch(q.market_time).toString(QStringLiteral("d MMM HH:mm"));
+        self->set_market_status(
+            tr("%1 spot %2 %3%4 (delayed quote)")
+                .arg(sym, num(q.price, 2), self->market_ccy_, when.isEmpty() ? QString() : tr(" as of %1").arg(when)));
+        self->apply_rate_for_tenor();
+    };
+    const QString topic = services::MarketDataService::quote_topic(sym);
+    auto& hub = datahub::DataHub::instance();
+    if (const QVariant cached = hub.peek(topic); cached.canConvert<services::QuoteData>()) {
+        apply_quote(cached.value<services::QuoteData>());
+    } else {
+        auto* guard = new QObject(this);
+        QPointer<QObject> guard_ptr(guard);
+        auto done = std::make_shared<bool>(false);
+        auto finish = [guard_ptr, topic, done]() {
+            if (*done)
+                return false;
+            *done = true;
+            if (guard_ptr) {
+                auto& h = datahub::DataHub::instance();
+                h.unsubscribe(guard_ptr, topic);
+                h.unsubscribe_errors(guard_ptr, topic);
+                guard_ptr->deleteLater();
             }
-            self->opt_spot_->setValue(q->price);
-            if (!q->currency.isEmpty())
-                self->market_ccy_ = q->currency;
-            QString when;
-            if (q->market_time > 0)
-                when = QDateTime::fromSecsSinceEpoch(q->market_time).toString(QStringLiteral("d MMM HH:mm"));
-            self->set_market_status(tr("%1 spot %2 %3%4 (delayed quote)")
-                                        .arg(sym, num(q->price, 2), self->market_ccy_,
-                                             when.isEmpty() ? QString() : tr(" as of %1").arg(when)));
-            self->apply_rate_for_tenor();
+            return true;
+        };
+        hub.subscribe(guard, topic, [apply_quote, finish](const QVariant& v) {
+            if (!v.canConvert<services::QuoteData>() || !finish())
+                return;
+            apply_quote(v.value<services::QuoteData>());
         });
+        if (!*done) {
+            hub.subscribe_errors(guard, topic, [self, sym, finish](const QString&) {
+                if (!finish() || !self || self->market_symbol_ != sym)
+                    return;
+                self->set_market_status(tr("No price found for %1 - type the spot yourself.").arg(sym), true);
+            });
+        }
+    }
     // Dividend yield, name, currency and the 52-week range from the shared company snapshot
     // (quote side only: one Yahoo call, cached 10 minutes and shared with the other tabs). It
     // also says when a company pays nothing, which the old info call could not tell apart

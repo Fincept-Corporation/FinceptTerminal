@@ -192,7 +192,7 @@ QVector<QuoteGridEntry> QuoteTableWidget::profile_entries(QuoteListKind kind, co
     }
     QVector<QuoteGridEntry> out;
     for (const auto& s : p.movers.mid(0, 10))
-        out.append({s, {}, {}});
+        out.append(QuoteGridEntry{s, {}, {}});
     return out;
 }
 

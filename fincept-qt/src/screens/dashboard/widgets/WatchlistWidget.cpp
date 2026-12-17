@@ -151,7 +151,7 @@ QVector<QuoteGridEntry> WatchlistWidget::default_entries() const {
                              [](const WatchlistStock& a, const WatchlistStock& b) { return a.sort_order < b.sort_order; });
             for (const auto& s : stocks)
                 if (!s.symbol.trimmed().isEmpty())
-                    out.append({s.symbol.trimmed(), s.name, {}});
+                    out.append(QuoteGridEntry{s.symbol.trimmed(), s.name, {}});
         }
         return out;
     }
