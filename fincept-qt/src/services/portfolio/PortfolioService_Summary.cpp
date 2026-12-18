@@ -68,7 +68,8 @@ void PortfolioService::load_summary(const QString& portfolio_id) {
         const QString raw = QString::fromStdString(assets_r.error());
         LOG_ERROR("PortfolioSvc", logf("Portfolio summary failed: the holdings could not be read",
                                        {{"portfolio", portfolio_id}, {"error", raw.left(300)}}));
-        emit summary_error(portfolio_id, storage_failure_text(tr("The holdings of this portfolio could not be read."), raw));
+        emit summary_error(portfolio_id,
+                           storage_failure_text(tr("The holdings of this portfolio could not be read."), raw));
         return;
     }
 
@@ -206,9 +207,9 @@ bool PortfolioService::try_broker_quotes(const QString& portfolio_id, const QVec
                         quote_map.insert(yf_key, q);
                     }
                     LOG_DEBUG("PortfolioSvc", QString("Broker quotes: %1 of %2 for portfolio %3")
-                                                 .arg(quote_map.size())
-                                                 .arg(key_to_yf.size())
-                                                 .arg(portfolio_id));
+                                                  .arg(quote_map.size())
+                                                  .arg(key_to_yf.size())
+                                                  .arg(portfolio_id));
                 } else {
                     // Broker call failed — log and fall back to yfinance for
                     // _this_ refresh. The portfolio stays linked; next refresh
@@ -242,7 +243,8 @@ bool PortfolioService::try_broker_quotes(const QString& portfolio_id, const QVec
 
 // ── FX history for trade-date cost in the base currency ───────────────────────
 
-std::optional<double> PortfolioService::historical_fx(const QString& ccy, const QString& base, const QDate& date) const {
+std::optional<double> PortfolioService::historical_fx(const QString& ccy, const QString& base,
+                                                      const QDate& date) const {
     const QString c = core::market::major_currency(ccy);
     const QString b = core::market::major_currency(base);
     if (c == b)
@@ -325,8 +327,7 @@ void PortfolioService::finalize_summary(const QString& portfolio_id, const QVect
 
 void PortfolioService::finish_summary(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
                                       const portfolio::Portfolio& portfolio, const QHash<QString, QuoteData>& quote_map,
-                                      const portfolio::LedgerOptions& opt,
-                                      const QVector<portfolio::Transaction>& txns,
+                                      const portfolio::LedgerOptions& opt, const QVector<portfolio::Transaction>& txns,
                                       const portfolio::LedgerResult& ledger) {
     auto& repo = PortfolioRepository::instance();
     const QString base = portfolio::base_currency_of(portfolio);
@@ -351,7 +352,13 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
         if (!fx_history_.contains(ccy + QLatin1Char('>') + base) && !missing_hist.contains(ccy))
             missing_hist.append(ccy);
     }
-    if (!missing_hist.isEmpty() && earliest.isValid())
+    const auto cost_fx_setting = SettingsRepository::instance().get(QStringLiteral("portfolio.cost_fx_basis"));
+    const portfolio::CostFxBasis cost_fx_basis = cost_fx_setting.is_ok()
+                                                     ? portfolio::cost_fx_basis_from_string(cost_fx_setting.value())
+                                                     : portfolio::CostFxBasis::PurchaseDate;
+    const bool use_historical_fx = (cost_fx_basis == portfolio::CostFxBasis::PurchaseDate);
+
+    if (use_historical_fx && !missing_hist.isEmpty() && earliest.isValid())
         request_fx_history(portfolio_id, missing_hist, base, earliest);
 
     portfolio::ValuationInputs in;
@@ -359,6 +366,7 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
     in.assets = assets;
     in.quotes = quote_map;
     in.ledger = &ledger;
+    in.cost_fx_basis = cost_fx_basis;
     auto& fx = FxRateService::instance();
     // The quotes behind each conversion are kept: a rate older than the user's "FX stale
     // after" setting is still used (never dropped or replaced by 1.0) but named in the
@@ -388,8 +396,10 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
     if (!ccys.isEmpty())
         fx.ensure_currencies(ccys, base);
     bool history_pending = false;
-    for (const QString& c : missing_hist)
-        history_pending = history_pending || fx_history_requested_.contains(c + QLatin1Char('>') + base);
+    if (use_historical_fx) {
+        for (const QString& c : missing_hist)
+            history_pending = history_pending || fx_history_requested_.contains(c + QLatin1Char('>') + base);
+    }
     QStringList waiting_spot;
     for (const QString& c : ccys)
         if (!fx.rate(c, base).has_value())
@@ -433,9 +443,11 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
         QString snap_date = summary.as_of;
         if (snap_date.isEmpty()) {
             const auto legs = parse_benchmark(benchmark_for(portfolio));
-            const auto* venue = core::market::venue_for_symbol(legs.isEmpty() ? QStringLiteral("SPY") : legs.first().first);
-            snap_date = venue ? core::market::trading_date(*venue, QDateTime::currentDateTimeUtc()).toString(Qt::ISODate)
-                              : QDate::currentDate().toString(Qt::ISODate);
+            const auto* venue =
+                core::market::venue_for_symbol(legs.isEmpty() ? QStringLiteral("SPY") : legs.first().first);
+            snap_date = venue
+                            ? core::market::trading_date(*venue, QDateTime::currentDateTimeUtc()).toString(Qt::ISODate)
+                            : QDate::currentDate().toString(Qt::ISODate);
         }
         const double cost = summary.total_cost_basis + (summary.cash_in_nav ? summary.cash_value : 0.0);
         const double pnl = summary.total_market_value - cost;
