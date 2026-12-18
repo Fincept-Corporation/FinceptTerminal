@@ -1254,6 +1254,15 @@ fincept_add_test(tst_latency_tracker
     "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
 target_link_libraries(tst_latency_tracker PRIVATE Qt6::Sql)
 
+# src/storage/sqlite/migrations/v068_paper_gtt.cpp — schema & idempotency tests
+fincept_add_test(tst_paper_gtt
+    tst_paper_gtt.cpp
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/migrations/v068_paper_gtt.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/migrations/MigrationRunner.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/SqliteSupport.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
+target_link_libraries(tst_paper_gtt PRIVATE Qt6::Sql)
+
 # One target that builds every suite and nothing of the app:
 #   cmake --build <build> --target fincept_unit_tests && ctest --test-dir <build>
 # (CI uses this, so a new suite is picked up without touching the workflow.)

@@ -1098,6 +1098,7 @@ set(STORAGE_SOURCES
     # Notes board: status / order / review rows, named boards, wall layout (v065 is Derivatives').
     src/storage/sqlite/migrations/v066_notes_board.cpp
     src/storage/sqlite/migrations/v067_order_latency.cpp
+    src/storage/sqlite/migrations/v068_paper_gtt.cpp
     src/storage/repositories/NoteBoardRepository.cpp
     # Symbol system WP2: the local instrument index (repository, bundled seed, async service).
     src/storage/repositories/SymbolMasterRepository.cpp
@@ -3766,6 +3767,7 @@ set_source_files_properties(
 set_source_files_properties(
     src/storage/sqlite/migrations/v066_notes_board.cpp
     src/storage/sqlite/migrations/v067_order_latency.cpp
+    src/storage/sqlite/migrations/v068_paper_gtt.cpp
     src/storage/repositories/NoteBoardRepository.cpp
     src/ui/widgets/ScreenCommandBar.cpp
     src/ui/widgets/ScreenStatusBar.cpp

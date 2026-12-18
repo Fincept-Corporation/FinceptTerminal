@@ -1,5 +1,9 @@
 #include "storage/repositories/PaperTradingRepository.h"
 
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
 #include <cmath>
 
 namespace fincept {
@@ -483,6 +487,215 @@ Result<PtStats> PaperTradingRepository::get_stats(const QString& portfolio_id) {
     s.profit_factor =
         gross_loss_abs > 0 ? s.gross_profit / gross_loss_abs : (s.gross_profit > 0 ? s.gross_profit : 0.0);
     return Result<PtStats>::ok(s);
+}
+
+// ── GTT Orders (v068) ────────────────────────────────────────────────────────
+
+namespace {
+
+const char* kGttCols = "id, portfolio_id, symbol, exchange, gtt_type, last_price, status, "
+                       "triggers_json, triggered_leg_index, triggered_order_id, created_at, updated_at";
+
+QString gtt_non_null(const QString& s) {
+    return s.isNull() ? QStringLiteral("") : s;
+}
+
+QString gtt_type_to_str(GttOrderType t) {
+    return t == GttOrderType::OCO ? QStringLiteral("oco") : QStringLiteral("single");
+}
+
+GttOrderType gtt_type_from_str(const QString& s) {
+    return s.compare(QLatin1String("oco"), Qt::CaseInsensitive) == 0 ? GttOrderType::OCO : GttOrderType::Single;
+}
+
+QString gtt_product_to_str(ProductType p) {
+    switch (p) {
+        case ProductType::Intraday:
+            return QStringLiteral("MIS");
+        case ProductType::Margin:
+            return QStringLiteral("NRML");
+        case ProductType::MTF:
+            return QStringLiteral("MTF");
+        default:
+            return QStringLiteral("CNC");
+    }
+}
+
+ProductType gtt_product_from_str(const QString& s) {
+    const QString u = s.trimmed().toUpper();
+    if (u == QLatin1String("MIS") || u == QLatin1String("INTRADAY"))
+        return ProductType::Intraday;
+    if (u == QLatin1String("NRML") || u == QLatin1String("MARGIN"))
+        return ProductType::Margin;
+    if (u == QLatin1String("MTF"))
+        return ProductType::MTF;
+    return ProductType::Delivery;
+}
+
+QString encode_gtt_triggers(const QVector<GttTrigger>& triggers) {
+    QJsonArray arr;
+    for (const auto& t : triggers) {
+        QJsonObject o;
+        o.insert(QStringLiteral("trigger_price"), t.trigger_price);
+        o.insert(QStringLiteral("limit_price"), t.limit_price);
+        o.insert(QStringLiteral("quantity"), t.quantity);
+        o.insert(QStringLiteral("side"), t.side == OrderSide::Sell ? QStringLiteral("sell") : QStringLiteral("buy"));
+        o.insert(QStringLiteral("order_type"),
+                 t.order_type == OrderType::Market ? QStringLiteral("market") : QStringLiteral("limit"));
+        o.insert(QStringLiteral("product"), gtt_product_to_str(t.product));
+        arr.append(o);
+    }
+    return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+}
+
+QVector<GttTrigger> decode_gtt_triggers(const QString& json) {
+    QVector<GttTrigger> out;
+    const QJsonArray arr = QJsonDocument::fromJson(json.toUtf8()).array();
+    out.reserve(arr.size());
+    for (const QJsonValue& v : arr) {
+        if (!v.isObject())
+            continue;
+        const QJsonObject o = v.toObject();
+        GttTrigger t;
+        t.trigger_price = o.value(QStringLiteral("trigger_price")).toDouble();
+        t.limit_price = o.value(QStringLiteral("limit_price")).toDouble();
+        t.quantity = o.value(QStringLiteral("quantity")).toDouble();
+        t.side = o.value(QStringLiteral("side")).toString().compare(QLatin1String("sell"), Qt::CaseInsensitive) == 0
+                     ? OrderSide::Sell
+                     : OrderSide::Buy;
+        t.order_type =
+            o.value(QStringLiteral("order_type")).toString().compare(QLatin1String("market"), Qt::CaseInsensitive) == 0
+                ? OrderType::Market
+                : OrderType::Limit;
+        t.product = gtt_product_from_str(o.value(QStringLiteral("product")).toString());
+        out.append(t);
+    }
+    return out;
+}
+
+PaperTradingRepository::PtGttRow map_gtt_row(QSqlQuery& q) {
+    PaperTradingRepository::PtGttRow row;
+    row.order.gtt_id = q.value(0).toString();
+    row.portfolio_id = q.value(1).toString();
+    row.order.symbol = q.value(2).toString();
+    row.order.exchange = q.value(3).toString();
+    row.order.type = gtt_type_from_str(q.value(4).toString());
+    row.order.last_price = q.value(5).toDouble();
+    row.order.status = q.value(6).toString();
+    row.order.triggers = decode_gtt_triggers(q.value(7).toString());
+    row.triggered_leg_index = q.value(8).isNull() ? -1 : q.value(8).toInt();
+    row.triggered_order_id = q.value(9).toString();
+    row.order.created_at = q.value(10).toString();
+    row.order.updated_at = q.value(11).toString();
+    return row;
+}
+
+} // namespace
+
+Result<void> PaperTradingRepository::insert_gtt(const QString& portfolio_id, const GttOrder& gtt) {
+    const QString status = gtt.status.isEmpty() ? QStringLiteral("active") : gtt.status;
+    return exec_write("INSERT INTO pt_gtt_orders (id, portfolio_id, symbol, exchange, gtt_type, last_price, status, "
+                      "triggers_json, triggered_order_id, created_at, updated_at) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
+                      {gtt_non_null(gtt.gtt_id), gtt_non_null(portfolio_id), gtt_non_null(gtt.symbol),
+                       gtt_non_null(gtt.exchange), gtt_type_to_str(gtt.type), gtt.last_price, status,
+                       encode_gtt_triggers(gtt.triggers), gtt_non_null(gtt.created_at), gtt_non_null(gtt.updated_at)});
+}
+
+Result<PaperTradingRepository::PtGttRow> PaperTradingRepository::get_gtt(const QString& gtt_id) {
+    auto r = db().execute(QStringLiteral("SELECT %1 FROM pt_gtt_orders WHERE id = ?").arg(QLatin1String(kGttCols)),
+                          {gtt_id});
+    if (r.is_err())
+        return Result<PtGttRow>::err(r.error());
+    auto& q = r.value();
+    if (!q.next())
+        return Result<PtGttRow>::err("GTT order not found");
+    return Result<PtGttRow>::ok(map_gtt_row(q));
+}
+
+Result<QVector<PaperTradingRepository::PtGttRow>> PaperTradingRepository::list_gtts(const QString& portfolio_id,
+                                                                                    const QString& status) {
+    auto r = status.isEmpty()
+                 ? db().execute(
+                       QStringLiteral("SELECT %1 FROM pt_gtt_orders WHERE portfolio_id = ? ORDER BY created_at DESC")
+                           .arg(QLatin1String(kGttCols)),
+                       {portfolio_id})
+                 : db().execute(QStringLiteral("SELECT %1 FROM pt_gtt_orders WHERE portfolio_id = ? AND status = ? "
+                                               "ORDER BY created_at DESC")
+                                    .arg(QLatin1String(kGttCols)),
+                                {portfolio_id, status});
+    if (r.is_err())
+        return Result<QVector<PtGttRow>>::err(r.error());
+    QVector<PtGttRow> out;
+    auto& q = r.value();
+    while (q.next())
+        out.append(map_gtt_row(q));
+    return Result<QVector<PtGttRow>>::ok(std::move(out));
+}
+
+Result<QVector<PaperTradingRepository::PtGttRow>> PaperTradingRepository::list_active_gtts(const QString& portfolio_id,
+                                                                                           const QString& symbol) {
+    auto r = symbol.isEmpty()
+                 ? db().execute(QStringLiteral("SELECT %1 FROM pt_gtt_orders WHERE portfolio_id = ? "
+                                               "AND status = 'active' ORDER BY created_at ASC")
+                                    .arg(QLatin1String(kGttCols)),
+                                {portfolio_id})
+                 : db().execute(QStringLiteral("SELECT %1 FROM pt_gtt_orders WHERE portfolio_id = ? "
+                                               "AND symbol = ? AND status = 'active' ORDER BY created_at ASC")
+                                    .arg(QLatin1String(kGttCols)),
+                                {portfolio_id, symbol});
+    if (r.is_err())
+        return Result<QVector<PtGttRow>>::err(r.error());
+    QVector<PtGttRow> out;
+    auto& q = r.value();
+    while (q.next())
+        out.append(map_gtt_row(q));
+    return Result<QVector<PtGttRow>>::ok(std::move(out));
+}
+
+Result<void> PaperTradingRepository::update_gtt(const QString& gtt_id, const QString& portfolio_id,
+                                                const GttOrder& gtt) {
+    return exec_write("UPDATE pt_gtt_orders SET symbol = ?, exchange = ?, gtt_type = ?, last_price = ?, "
+                      "triggers_json = ?, updated_at = ? WHERE id = ? AND portfolio_id = ? AND status = 'active'",
+                      {gtt_non_null(gtt.symbol), gtt_non_null(gtt.exchange), gtt_type_to_str(gtt.type), gtt.last_price,
+                       encode_gtt_triggers(gtt.triggers), gtt_non_null(gtt.updated_at), gtt_id, portfolio_id});
+}
+
+Result<bool> PaperTradingRepository::claim_gtt_trigger(const QString& gtt_id, int leg_index,
+                                                       const QString& updated_at) {
+    auto r = db().execute(
+        QStringLiteral("UPDATE pt_gtt_orders SET status = 'triggered', triggered_leg_index = ?, updated_at = ? "
+                       "WHERE id = ? AND status = 'active'"),
+        {leg_index, gtt_non_null(updated_at), gtt_id});
+    if (r.is_err())
+        return Result<bool>::err(r.error());
+    return Result<bool>::ok(r.value().numRowsAffected() == 1);
+}
+
+Result<void> PaperTradingRepository::set_gtt_triggered_order(const QString& gtt_id, const QString& order_id,
+                                                             const QString& updated_at) {
+    return exec_write("UPDATE pt_gtt_orders SET triggered_order_id = ?, updated_at = ? WHERE id = ?",
+                      {gtt_non_null(order_id), gtt_non_null(updated_at), gtt_id});
+}
+
+Result<bool> PaperTradingRepository::cancel_gtt(const QString& gtt_id, const QString& portfolio_id,
+                                                const QString& updated_at) {
+    auto r = db().execute(QStringLiteral("UPDATE pt_gtt_orders SET status = 'cancelled', updated_at = ? "
+                                         "WHERE id = ? AND portfolio_id = ? AND status = 'active'"),
+                          {gtt_non_null(updated_at), gtt_id, portfolio_id});
+    if (r.is_err())
+        return Result<bool>::err(r.error());
+    return Result<bool>::ok(r.value().numRowsAffected() == 1);
+}
+
+Result<void> PaperTradingRepository::cancel_all_gtts(const QString& portfolio_id, const QString& updated_at) {
+    return exec_write("UPDATE pt_gtt_orders SET status = 'cancelled', updated_at = ? "
+                      "WHERE portfolio_id = ? AND status = 'active'",
+                      {gtt_non_null(updated_at), portfolio_id});
+}
+
+Result<void> PaperTradingRepository::delete_all_gtts(const QString& portfolio_id) {
+    return exec_write("DELETE FROM pt_gtt_orders WHERE portfolio_id = ?", {portfolio_id});
 }
 
 } // namespace fincept

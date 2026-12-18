@@ -283,6 +283,93 @@ void run_delayed_price_cases(const CheckFn& check) {
               res.outcome == PtSimOutcome::Rejected && res.message.contains(QStringLiteral("margin"), Qt::CaseInsensitive));
     }
 
+    // ── 22. Paper GTT orders (Single, OCO, modify, cancel, print-time guard) ────
+    {
+        const QString sym = QStringLiteral("GTT1.NS");
+        GttOrder single;
+        single.symbol = sym;
+        single.exchange = QStringLiteral("NSE");
+        single.type = GttOrderType::Single;
+        single.last_price = 100.0;
+        GttTrigger t;
+        t.trigger_price = 105.0;
+        t.limit_price = 0.0;
+        t.quantity = 5.0;
+        t.side = OrderSide::Buy;
+        t.order_type = OrderType::Market;
+        t.product = ProductType::Delivery;
+        single.triggers.append(t);
+
+        const auto placed = pt_gtt_place(pid, single);
+        check("gtt: single order accepted", placed.success && !placed.gtt_id.isEmpty());
+
+        // Stale delayed quote before arming must not trigger.
+        PtDelayedQuote stale;
+        stale.price = 110.0;
+        stale.received_ms = QDateTime::currentMSecsSinceEpoch();
+        stale.printed_ms = QDateTime::currentMSecsSinceEpoch() - 60'000;
+        stale.session_open = true;
+        check("gtt: stale delayed tick does not trigger", pt_match_delayed_quote(pid, sym, stale) == 0);
+
+        // Below trigger price does not fire.
+        check("gtt: price below upside trigger does not fire", pt_check_gtt_triggers(pid, sym, 104.0, 0) == 0);
+
+        // Modify trigger upward, verify below new trigger doesn't fire, then fire at new trigger.
+        GttOrder mod = single;
+        mod.triggers[0].trigger_price = 108.0;
+        const GttOrder updated = pt_gtt_modify(pid, placed.gtt_id, mod);
+        check("gtt: modify updates trigger price", approx(updated.triggers.first().trigger_price, 108.0));
+        check("gtt: old trigger no longer fires after modify", pt_check_gtt_triggers(pid, sym, 106.0, 0) == 0);
+        check("gtt: fires at modified trigger", pt_check_gtt_triggers(pid, sym, 108.5, 0) == 1);
+        const auto after_fire = pt_gtt_get(pid, placed.gtt_id);
+        check("gtt: status transitions to triggered and never double-fires",
+              after_fire && after_fire->status == QLatin1String("triggered") &&
+                  pt_check_gtt_triggers(pid, sym, 112.0, 0) == 0);
+
+        // OCO with one LIMIT leg: triggering one leg cancels the sibling and rests limit order in OrderMatcher.
+        const QString oco_sym = QStringLiteral("GTT2.NS");
+        GttOrder oco;
+        oco.symbol = oco_sym;
+        oco.exchange = QStringLiteral("NSE");
+        oco.type = GttOrderType::OCO;
+        oco.last_price = 100.0;
+        GttTrigger sl{95.0, 0.0, 2.0, OrderSide::Sell, OrderType::Market, ProductType::Delivery};
+        GttTrigger tp{110.0, 109.0, 2.0, OrderSide::Sell, OrderType::Limit, ProductType::Delivery};
+        oco.triggers = {sl, tp};
+        const auto oco_res = pt_gtt_place(pid, oco);
+        check("gtt: OCO order accepted", oco_res.success);
+        check("gtt: OCO fires upper limit leg", pt_check_gtt_triggers(pid, oco_sym, 111.0, 0) == 1);
+        check("gtt: OCO limit leg rests in matcher",
+              !OrderMatcher::instance().get_pending_orders(oco_sym, pid).isEmpty());
+        check("gtt: OCO sibling never fires after trigger", pt_check_gtt_triggers(pid, oco_sym, 90.0, 0) == 0);
+
+        // Cancel prevents future trigger.
+        const QString c_sym = QStringLiteral("GTT3.NS");
+        GttOrder canc = single;
+        canc.symbol = c_sym;
+        const auto c_res = pt_gtt_place(pid, canc);
+        pt_gtt_cancel(pid, c_res.gtt_id);
+        const auto c_row = pt_gtt_get(pid, c_res.gtt_id);
+        check("gtt: cancelled order never triggers",
+              c_row && c_row->status == QLatin1String("cancelled") && pt_check_gtt_triggers(pid, c_sym, 120.0, 0) == 0);
+
+        // Invalid OCO triggers (not bracketing last_price) are refused.
+        GttOrder bad = oco;
+        bad.triggers[0].trigger_price = 102.0;
+        check("gtt: invalid OCO triggers rejected", !pt_gtt_place(pid, bad).success);
+
+        // Unaffordable GTT leg triggers once and fails cleanly without looping.
+        const QString big_sym = QStringLiteral("GTTBIG.NS");
+        GttOrder big = single;
+        big.symbol = big_sym;
+        big.triggers[0].quantity = 1'000'000.0;
+        const auto big_res = pt_gtt_place(pid, big);
+        check("gtt: unaffordable GTT triggers once",
+              big_res.success && pt_check_gtt_triggers(pid, big_sym, 120.0, 0) == 1);
+        check("gtt: unaffordable GTT does not re-trigger on next tick",
+              pt_check_gtt_triggers(pid, big_sym, 125.0, 0) == 0);
+    }
+
     OrderMatcher::instance().clear_portfolio_orders(pid);
     pt_delete_portfolio(pid);
 }

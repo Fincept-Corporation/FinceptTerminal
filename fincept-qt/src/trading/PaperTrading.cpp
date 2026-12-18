@@ -370,6 +370,7 @@ QVector<PtPortfolio> pt_list_portfolios(const QString& exchange) {
 }
 
 void pt_delete_portfolio(const QString& id) {
+    repo().delete_all_gtts(id);
     repo().delete_all_trades(id);
     repo().cancel_all_orders(id);
     repo().delete_all_positions(id);
@@ -378,6 +379,7 @@ void pt_delete_portfolio(const QString& id) {
 
 PtPortfolio pt_reset_portfolio(const QString& id) {
     pt_get_portfolio(id); // verify exists
+    repo().cancel_all_gtts(id, now_rfc3339());
     repo().delete_all_trades(id);
     repo().cancel_all_orders(id);
     repo().delete_all_positions(id);
@@ -1240,7 +1242,8 @@ int pt_match_delayed_quote(const QString& portfolio_id, const QString& symbol, c
     matcher.check_orders(symbol, pd, portfolio_id, q.printed_ms);
     const int after = int(matcher.get_pending_orders(symbol, portfolio_id).size());
     matcher.check_sl_tp_triggers(portfolio_id, symbol, q.price);
-    return std::max(0, before - after);
+    const int gtt_triggered = pt_check_gtt_triggers(portfolio_id, symbol, q.price, q.printed_ms);
+    return std::max(0, before - after) + gtt_triggered;
 }
 
 int pt_settle_delayed_sessions(const QString& portfolio_id,
@@ -1386,6 +1389,263 @@ PtOrder pt_modify_order(const QString& order_id, double new_quantity, double new
         }
         throw std::runtime_error(std::string("Modify refused: ") + e.what() + " — the original order was re-placed");
     }
+}
+
+// ============================================================================
+// Paper GTT (Good-Till-Triggered) Orders (v068)
+// ============================================================================
+
+namespace {
+
+QString pt_gtt_product_str(ProductType p) {
+    switch (p) {
+        case ProductType::Intraday:
+            return QStringLiteral("MIS");
+        case ProductType::Margin:
+            return QStringLiteral("NRML");
+        case ProductType::MTF:
+            return QStringLiteral("MTF");
+        default:
+            return QStringLiteral("CNC");
+    }
+}
+
+qint64 pt_gtt_parse_utc_ms(const QString& iso) {
+    if (iso.isEmpty())
+        return 0;
+    QDateTime dt = QDateTime::fromString(iso, Qt::ISODateWithMs);
+    if (!dt.isValid())
+        dt = QDateTime::fromString(iso, Qt::ISODate);
+    return dt.isValid() ? dt.toUTC().toMSecsSinceEpoch() : 0;
+}
+
+QString pt_gtt_validate(const GttOrder& gtt) {
+    if (gtt.symbol.trimmed().isEmpty())
+        return QStringLiteral("GTT order missing symbol");
+    if (!std::isfinite(gtt.last_price) || gtt.last_price < 0.0)
+        return QStringLiteral("Invalid GTT last_price");
+    const int expected = gtt.type == GttOrderType::OCO ? 2 : 1;
+    if (gtt.triggers.size() != expected) {
+        return expected == 2 ? QStringLiteral("OCO GTT requires exactly 2 trigger legs")
+                             : QStringLiteral("Single GTT requires exactly 1 trigger leg");
+    }
+    for (int i = 0; i < gtt.triggers.size(); ++i) {
+        const auto& t = gtt.triggers.at(i);
+        if (!std::isfinite(t.trigger_price) || t.trigger_price <= 0.0)
+            return QStringLiteral("GTT trigger_price must be positive");
+        if (!std::isfinite(t.quantity) || t.quantity <= 0.0)
+            return QStringLiteral("GTT quantity must be positive");
+        if (!std::isfinite(t.limit_price) || t.limit_price < 0.0)
+            return QStringLiteral("GTT limit_price must be non-negative");
+        if (t.order_type == OrderType::Limit && t.limit_price <= 0.0)
+            return QStringLiteral("Limit GTT leg requires a positive limit_price");
+    }
+    if (gtt.type == GttOrderType::OCO) {
+        const double p0 = gtt.triggers.at(0).trigger_price;
+        const double p1 = gtt.triggers.at(1).trigger_price;
+        if (std::fabs(p0 - p1) <= 1e-12)
+            return QStringLiteral("OCO GTT trigger prices must be distinct");
+        if (gtt.last_price > 0.0) {
+            const double lo = p0 < p1 ? p0 : p1;
+            const double hi = p0 < p1 ? p1 : p0;
+            if (!(lo <= gtt.last_price && gtt.last_price <= hi))
+                return QStringLiteral("OCO GTT triggers must bracket last_price");
+        }
+    }
+    return {};
+}
+
+bool pt_gtt_should_fire(const GttOrder& gtt, int leg_idx, double price) {
+    const auto& trig = gtt.triggers.at(leg_idx);
+    if (gtt.last_price > 0.0) {
+        if (std::fabs(trig.trigger_price - gtt.last_price) <= 1e-12)
+            return true;
+        return trig.trigger_price > gtt.last_price ? (price >= trig.trigger_price) : (price <= trig.trigger_price);
+    }
+    if (gtt.type == GttOrderType::OCO && gtt.triggers.size() == 2) {
+        const double other = gtt.triggers.at(1 - leg_idx).trigger_price;
+        return trig.trigger_price > other ? (price >= trig.trigger_price) : (price <= trig.trigger_price);
+    }
+    return trig.side == OrderSide::Sell ? (price <= trig.trigger_price) : (price >= trig.trigger_price);
+}
+
+} // namespace
+
+GttPlaceResponse pt_gtt_place(const QString& portfolio_id, const GttOrder& order) {
+    try {
+        pt_get_portfolio(portfolio_id);
+    } catch (const std::exception& e) {
+        return {false, {}, QString::fromUtf8(e.what())};
+    }
+    GttOrder gtt = order;
+    gtt.symbol = gtt.symbol.trimmed();
+    gtt.exchange = gtt.exchange.trimmed();
+    if (const QString v_err = pt_gtt_validate(gtt); !v_err.isEmpty())
+        return {false, {}, v_err};
+
+    const QString now = now_rfc3339();
+    gtt.gtt_id = generate_uuid();
+    gtt.status = QStringLiteral("active");
+    gtt.created_at = now;
+    gtt.updated_at = now;
+    if (auto r = repo().insert_gtt(portfolio_id, gtt); r.is_err())
+        return {false, {}, QString::fromStdString(r.error())};
+
+    LOG_AUDIT(kPtAudit, logf("GTT accepted", {{"venue", "paper"},
+                                              {"mode", "paper"},
+                                              {"portfolio", log_mask(portfolio_id)},
+                                              {"gtt_id", gtt.gtt_id},
+                                              {"symbol", gtt.symbol},
+                                              {"type", gtt.type == GttOrderType::OCO ? "oco" : "single"},
+                                              {"legs", static_cast<int>(gtt.triggers.size())}}));
+    return {true, gtt.gtt_id, {}};
+}
+
+std::optional<GttOrder> pt_gtt_get(const QString& portfolio_id, const QString& gtt_id) {
+    auto r = repo().get_gtt(gtt_id);
+    if (r.is_err() || r.value().portfolio_id != portfolio_id)
+        return std::nullopt;
+    return r.value().order;
+}
+
+QVector<GttOrder> pt_gtt_list(const QString& portfolio_id, const QString& status) {
+    QVector<GttOrder> out;
+    auto r = repo().list_gtts(portfolio_id, status);
+    if (r.is_err()) {
+        LOG_WARN("PaperTrading",
+                 QStringLiteral("Failed to list GTT orders: %1").arg(QString::fromStdString(r.error())));
+        return out;
+    }
+    out.reserve(r.value().size());
+    for (const auto& row : r.value())
+        out.append(row.order);
+    return out;
+}
+
+GttOrder pt_gtt_modify(const QString& portfolio_id, const QString& gtt_id, const GttOrder& updated) {
+    auto existing_r = repo().get_gtt(gtt_id);
+    if (existing_r.is_err() || existing_r.value().portfolio_id != portfolio_id)
+        throw std::runtime_error("GTT order not found");
+    const auto& existing = existing_r.value().order;
+    if (existing.status != QLatin1String("active"))
+        throw std::runtime_error("GTT order is no longer active and cannot be modified");
+
+    GttOrder next = existing;
+    if (!updated.symbol.trimmed().isEmpty())
+        next.symbol = updated.symbol.trimmed();
+    if (!updated.exchange.trimmed().isEmpty())
+        next.exchange = updated.exchange.trimmed();
+    next.type = updated.type;
+    if (updated.last_price > 0.0)
+        next.last_price = updated.last_price;
+    next.triggers = updated.triggers;
+    next.updated_at = now_rfc3339();
+
+    if (const QString v_err = pt_gtt_validate(next); !v_err.isEmpty())
+        throw std::runtime_error(v_err.toStdString());
+    pt_require(repo().update_gtt(gtt_id, portfolio_id, next), "update GTT");
+
+    LOG_AUDIT(kPtAudit, logf("GTT modified", {{"venue", "paper"},
+                                              {"mode", "paper"},
+                                              {"portfolio", log_mask(portfolio_id)},
+                                              {"gtt_id", gtt_id},
+                                              {"symbol", next.symbol},
+                                              {"type", next.type == GttOrderType::OCO ? "oco" : "single"}}));
+    return next;
+}
+
+void pt_gtt_cancel(const QString& portfolio_id, const QString& gtt_id) {
+    auto existing_r = repo().get_gtt(gtt_id);
+    if (existing_r.is_err() || existing_r.value().portfolio_id != portfolio_id)
+        throw std::runtime_error("GTT order not found");
+    auto r = repo().cancel_gtt(gtt_id, portfolio_id, now_rfc3339());
+    if (r.is_err())
+        pt_storage_failure("cancel GTT", r.error());
+    if (!r.value())
+        throw std::runtime_error("GTT order is no longer active");
+
+    LOG_AUDIT(kPtAudit, logf("GTT cancelled", {{"venue", "paper"},
+                                               {"mode", "paper"},
+                                               {"portfolio", log_mask(portfolio_id)},
+                                               {"gtt_id", gtt_id},
+                                               {"symbol", existing_r.value().order.symbol}}));
+}
+
+int pt_check_gtt_triggers(const QString& portfolio_id, const QString& symbol, double price, qint64 printed_at_ms) {
+    if (!std::isfinite(price) || price <= 0.0 || symbol.isEmpty())
+        return 0;
+    auto list_r = repo().list_active_gtts(portfolio_id, symbol);
+    if (list_r.is_err()) {
+        LOG_WARN("PaperTrading", QStringLiteral("Failed to read active GTTs for %1: %2")
+                                     .arg(symbol, QString::fromStdString(list_r.error())));
+        return 0;
+    }
+    int triggered = 0;
+    for (const auto& row : list_r.value()) {
+        const GttOrder& gtt = row.order;
+        if (printed_at_ms > 0) {
+            const qint64 armed_ms = pt_gtt_parse_utc_ms(gtt.updated_at.isEmpty() ? gtt.created_at : gtt.updated_at);
+            if (armed_ms > 0 && printed_at_ms < armed_ms)
+                continue;
+        }
+        int hit_leg = -1;
+        for (int i = 0; i < gtt.triggers.size(); ++i) {
+            if (pt_gtt_should_fire(gtt, i, price)) {
+                hit_leg = i;
+                break;
+            }
+        }
+        if (hit_leg < 0)
+            continue;
+
+        const QString now = now_rfc3339();
+        auto claim_r = repo().claim_gtt_trigger(gtt.gtt_id, hit_leg, now);
+        if (claim_r.is_err() || !claim_r.value())
+            continue;
+
+        const GttTrigger& leg = gtt.triggers.at(hit_leg);
+        const bool is_market = (leg.order_type == OrderType::Market || leg.limit_price <= 0.0);
+        const QString side_str = leg.side == OrderSide::Sell ? QStringLiteral("sell") : QStringLiteral("buy");
+        const QString type_str = is_market ? QStringLiteral("market") : QStringLiteral("limit");
+        const QString product_str = pt_gtt_product_str(leg.product);
+        const std::optional<double> ord_price = is_market ? price : leg.limit_price;
+        try {
+            PtOrder placed =
+                pt_place_order(portfolio_id, gtt.symbol, side_str, type_str, leg.quantity, ord_price, std::nullopt,
+                               /*reduce_only=*/false, gtt.exchange, product_str, QStringLiteral("gtt:") + gtt.gtt_id);
+            if (is_market)
+                pt_fill_order(placed.id, price);
+            else
+                OrderMatcher::instance().add_order(placed);
+            (void)repo().set_gtt_triggered_order(gtt.gtt_id, placed.id, now);
+            LOG_AUDIT(kPtAudit, logf("GTT triggered", {{"venue", "paper"},
+                                                       {"mode", "paper"},
+                                                       {"portfolio", log_mask(portfolio_id)},
+                                                       {"gtt_id", gtt.gtt_id},
+                                                       {"order_id", placed.id},
+                                                       {"symbol", gtt.symbol},
+                                                       {"leg", hit_leg},
+                                                       {"trigger", leg.trigger_price},
+                                                       {"price", price},
+                                                       {"type", type_str}}));
+        } catch (const std::exception& e) {
+            LOG_WARN("PaperTrading", QStringLiteral("GTT %1 triggered at %2 but order failed: %3")
+                                         .arg(gtt.gtt_id)
+                                         .arg(price)
+                                         .arg(QString::fromUtf8(e.what())));
+            LOG_AUDIT(kPtAudit, logf("GTT trigger rejected", {{"venue", "paper"},
+                                                              {"mode", "paper"},
+                                                              {"portfolio", log_mask(portfolio_id)},
+                                                              {"gtt_id", gtt.gtt_id},
+                                                              {"symbol", gtt.symbol},
+                                                              {"leg", hit_leg},
+                                                              {"trigger", leg.trigger_price},
+                                                              {"price", price},
+                                                              {"reason", QString::fromUtf8(e.what())}}));
+        }
+        ++triggered;
+    }
+    return triggered;
 }
 
 } // namespace fincept::trading
