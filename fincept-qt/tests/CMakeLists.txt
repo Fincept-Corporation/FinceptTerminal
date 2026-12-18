@@ -1242,6 +1242,18 @@ fincept_add_test(tst_expression_engine
     "${PROJECT_SOURCE_DIR}/src/ui/formatting/NumberFormat.cpp"
     "${PROJECT_SOURCE_DIR}/src/ui/formatting/DateFormat.cpp")
 
+# src/trading/LatencyTracker.{h,cpp} + v067_order_latency.cpp — background SQLite
+# batch persistence, WAL + busy_timeout, ORDER-forever / DATA-auto-purge retention,
+# restart reload, and concurrent producers.
+fincept_add_test(tst_latency_tracker
+    tst_latency_tracker.cpp
+    "${PROJECT_SOURCE_DIR}/src/trading/LatencyTracker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/migrations/v067_order_latency.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/migrations/MigrationRunner.cpp"
+    "${PROJECT_SOURCE_DIR}/src/storage/sqlite/SqliteSupport.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
+target_link_libraries(tst_latency_tracker PRIVATE Qt6::Sql)
+
 # One target that builds every suite and nothing of the app:
 #   cmake --build <build> --target fincept_unit_tests && ctest --test-dir <build>
 # (CI uses this, so a new suite is picked up without touching the workflow.)
