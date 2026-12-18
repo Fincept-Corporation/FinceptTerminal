@@ -351,7 +351,13 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
         if (!fx_history_.contains(ccy + QLatin1Char('>') + base) && !missing_hist.contains(ccy))
             missing_hist.append(ccy);
     }
-    if (!missing_hist.isEmpty() && earliest.isValid())
+    const auto cost_fx_setting = SettingsRepository::instance().get(QStringLiteral("portfolio.cost_fx_basis"));
+    const portfolio::CostFxBasis cost_fx_basis = cost_fx_setting.is_ok()
+                                                     ? portfolio::cost_fx_basis_from_string(cost_fx_setting.value())
+                                                     : portfolio::CostFxBasis::PurchaseDate;
+    const bool use_historical_fx = (cost_fx_basis == portfolio::CostFxBasis::PurchaseDate);
+
+    if (use_historical_fx && !missing_hist.isEmpty() && earliest.isValid())
         request_fx_history(portfolio_id, missing_hist, base, earliest);
 
     portfolio::ValuationInputs in;
@@ -359,6 +365,7 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
     in.assets = assets;
     in.quotes = quote_map;
     in.ledger = &ledger;
+    in.cost_fx_basis = cost_fx_basis;
     auto& fx = FxRateService::instance();
     // The quotes behind each conversion are kept: a rate older than the user's "FX stale
     // after" setting is still used (never dropped or replaced by 1.0) but named in the
@@ -388,8 +395,10 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
     if (!ccys.isEmpty())
         fx.ensure_currencies(ccys, base);
     bool history_pending = false;
-    for (const QString& c : missing_hist)
-        history_pending = history_pending || fx_history_requested_.contains(c + QLatin1Char('>') + base);
+    if (use_historical_fx) {
+        for (const QString& c : missing_hist)
+            history_pending = history_pending || fx_history_requested_.contains(c + QLatin1Char('>') + base);
+    }
     QStringList waiting_spot;
     for (const QString& c : ccys)
         if (!fx.rate(c, base).has_value())
