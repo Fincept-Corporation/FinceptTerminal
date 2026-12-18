@@ -1220,6 +1220,15 @@ fincept_add_test(tst_equity_financials_analytics
 fincept_add_test(tst_tickerall_symbols
     tst_tickerall_symbols.cpp)
 
+# src/trading/exchanges/hyperliquid/HyperliquidSigner.{h,cpp} — OpenSSL 3+
+# EVP_PKEY secp256k1 ECDSA signing, EIP-712 digest, low-s, recovery id v,
+# and known-vector checks (RFC 6979 deterministic nonce on OpenSSL 3.2+).
+fincept_add_test(tst_hyperliquid_signer
+    tst_hyperliquid_signer.cpp
+    "${PROJECT_SOURCE_DIR}/src/trading/exchanges/hyperliquid/HyperliquidSigner.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/exchanges/hyperliquid/Keccak256.cpp")
+target_link_libraries(tst_hyperliquid_signer PRIVATE OpenSSL::Crypto)
+
 # One target that builds every suite and nothing of the app:
 #   cmake --build <build> --target fincept_unit_tests && ctest --test-dir <build>
 # (CI uses this, so a new suite is picked up without touching the workflow.)
