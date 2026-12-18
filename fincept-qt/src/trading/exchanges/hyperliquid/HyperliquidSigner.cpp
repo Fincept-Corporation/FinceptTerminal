@@ -30,15 +30,62 @@
 #include <QStringList>
 #include <QVariantList>
 
+#include <memory>
 #include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
+#include <openssl/evp.h>
 #include <openssl/obj_mac.h>
-#include <openssl/sha.h>
+#include <openssl/param_build.h>
+#include <openssl/params.h>
+#include <vector>
 
 namespace fincept::trading::hyperliquid {
 
 namespace {
+
+struct BnDeleter {
+    void operator()(BIGNUM* p) const { BN_free(p); }
+};
+struct SecretBnDeleter {
+    void operator()(BIGNUM* p) const { BN_clear_free(p); }
+};
+struct BnCtxDeleter {
+    void operator()(BN_CTX* p) const { BN_CTX_free(p); }
+};
+struct EcGroupDeleter {
+    void operator()(EC_GROUP* p) const { EC_GROUP_free(p); }
+};
+struct EcPointDeleter {
+    void operator()(EC_POINT* p) const { EC_POINT_free(p); }
+};
+struct EcdsaSigDeleter {
+    void operator()(ECDSA_SIG* p) const { ECDSA_SIG_free(p); }
+};
+struct EvpPkeyDeleter {
+    void operator()(EVP_PKEY* p) const { EVP_PKEY_free(p); }
+};
+struct EvpPkeyCtxDeleter {
+    void operator()(EVP_PKEY_CTX* p) const { EVP_PKEY_CTX_free(p); }
+};
+struct OsslParamBldDeleter {
+    void operator()(OSSL_PARAM_BLD* p) const { OSSL_PARAM_BLD_free(p); }
+};
+struct OsslParamDeleter {
+    void operator()(OSSL_PARAM* p) const { OSSL_PARAM_free(p); }
+};
+
+using BnPtr = std::unique_ptr<BIGNUM, BnDeleter>;
+using SecretBnPtr = std::unique_ptr<BIGNUM, SecretBnDeleter>;
+using BnCtxPtr = std::unique_ptr<BN_CTX, BnCtxDeleter>;
+using EcGroupPtr = std::unique_ptr<EC_GROUP, EcGroupDeleter>;
+using EcPointPtr = std::unique_ptr<EC_POINT, EcPointDeleter>;
+using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, EcdsaSigDeleter>;
+using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
+using EvpPkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, EvpPkeyCtxDeleter>;
+using OsslParamBldPtr = std::unique_ptr<OSSL_PARAM_BLD, OsslParamBldDeleter>;
+using OsslParamPtr = std::unique_ptr<OSSL_PARAM, OsslParamDeleter>;
 
 QString canonical_serialize(const QJsonValue& v);
 
@@ -129,28 +176,14 @@ QByteArray eip712_digest(const QByteArray& domain_separator, const QByteArray& s
 }
 
 // Sign a 32-byte digest with ECDSA over secp256k1, returning (r, s, v) where
-// v ∈ {27, 28} per the Ethereum ecrecover convention. RFC 6979 deterministic
-// nonce (default in modern OpenSSL ECDSA_do_sign).
+// v ∈ {27, 28} per the Ethereum ecrecover convention. Uses RFC 6979
+// deterministic nonces on OpenSSL 3.2+ when nonce-type is available.
 struct EcdsaSig {
     QByteArray r;           // 32 bytes
     QByteArray s;           // 32 bytes
     uint8_t v = 0;          // 27 or 28 (0 = not signed)
     QString signer_address; // 0x<20-byte hex>
 };
-
-// OpenSSL 3.0 deprecated the EC_KEY family in favour of EVP_PKEY. The
-// migration is non-trivial (EVP_PKEY/EVP_DigestSign with secp256k1, BN-level
-// signer-address recovery untouched) and out of scope for this build-hygiene
-// patch. Silencing the deprecation warning around this function so CI's
-// -Werror doesn't trip until we do the proper migration.
-// TODO(hyperliquid): port ecdsa_sign() to EVP_PKEY-based ECDSA.
-#if defined(__GNUC__) || defined(__clang__)
-#    pragma GCC diagnostic push
-#    pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#elif defined(_MSC_VER)
-#    pragma warning(push)
-#    pragma warning(disable : 4996)
-#endif
 
 // ECDSA public-key recovery for one candidate recovery id: rebuild R from r (x
 // coordinate) with the y parity selected by `recid`, then
@@ -160,140 +193,171 @@ struct EcdsaSig {
 // has probability ~2^-128 and is not part of the EVM ecrecover contract.
 bool hl_recid_matches(const EC_GROUP* group, const BIGNUM* order, const BIGNUM* r, const BIGNUM* s,
                       const unsigned char* digest, int digest_len, int recid, const EC_POINT* expected, BN_CTX* ctx) {
-    bool matched = false;
-    EC_POINT* big_r = EC_POINT_new(group);
-    EC_POINT* q = EC_POINT_new(group);
-    BIGNUM* e = BN_bin2bn(digest, digest_len, nullptr);
-    BIGNUM* r_inv = BN_new();
-    BIGNUM* u1 = BN_new();
-    BIGNUM* u2 = BN_new();
-    BIGNUM* zero = BN_new();
-    if (big_r && q && e && r_inv && u1 && u2 && zero) {
-        BN_zero(zero);
-        if (EC_POINT_set_compressed_coordinates(group, big_r, r, recid & 1, ctx) == 1 &&
-            BN_mod(e, e, order, ctx) == 1 && BN_mod_inverse(r_inv, r, order, ctx) != nullptr &&
-            BN_mod_mul(u1, e, r_inv, order, ctx) == 1 && BN_mod_sub(u1, zero, u1, order, ctx) == 1 &&
-            BN_mod_mul(u2, s, r_inv, order, ctx) == 1 && EC_POINT_mul(group, q, u1, big_r, u2, ctx) == 1) {
-            matched = EC_POINT_cmp(group, q, expected, ctx) == 0;
-        }
+    EcPointPtr big_r(EC_POINT_new(group));
+    EcPointPtr q(EC_POINT_new(group));
+    BnPtr e(BN_bin2bn(digest, digest_len, nullptr));
+    BnPtr r_inv(BN_new());
+    BnPtr u1(BN_new());
+    BnPtr u2(BN_new());
+    BnPtr zero(BN_new());
+    if (!big_r || !q || !e || !r_inv || !u1 || !u2 || !zero) {
+        return false;
     }
-    BN_free(zero);
-    BN_free(u2);
-    BN_free(u1);
-    BN_free(r_inv);
-    BN_free(e);
-    EC_POINT_free(q);
-    EC_POINT_free(big_r);
-    return matched;
+
+    BN_zero(zero.get());
+    if (EC_POINT_set_compressed_coordinates(group, big_r.get(), r, recid & 1, ctx) == 1 &&
+        BN_mod(e.get(), e.get(), order, ctx) == 1 && BN_mod_inverse(r_inv.get(), r, order, ctx) != nullptr &&
+        BN_mod_mul(u1.get(), e.get(), r_inv.get(), order, ctx) == 1 &&
+        BN_mod_sub(u1.get(), zero.get(), u1.get(), order, ctx) == 1 &&
+        BN_mod_mul(u2.get(), s, r_inv.get(), order, ctx) == 1 &&
+        EC_POINT_mul(group, q.get(), u1.get(), big_r.get(), u2.get(), ctx) == 1) {
+        return EC_POINT_cmp(group, q.get(), expected, ctx) == 0;
+    }
+    return false;
 }
 
 EcdsaSig ecdsa_sign(const QByteArray& digest, const QByteArray& priv_key_32) {
     EcdsaSig out;
-    EC_KEY* key = EC_KEY_new_by_curve_name(NID_secp256k1);
-    if (!key)
-        return out;
-
-    BIGNUM* bn =
-        BN_bin2bn(reinterpret_cast<const unsigned char*>(priv_key_32.constData()), priv_key_32.size(), nullptr);
-    if (!bn) {
-        EC_KEY_free(key);
+    if (digest.size() != 32 || priv_key_32.size() != 32) {
         return out;
     }
-    EC_KEY_set_private_key(key, bn);
 
-    // Derive public key for v recovery.
-    EC_POINT* pub = EC_POINT_new(EC_KEY_get0_group(key));
-    EC_POINT_mul(EC_KEY_get0_group(key), pub, bn, nullptr, nullptr, nullptr);
-    EC_KEY_set_public_key(key, pub);
+    EcGroupPtr group(EC_GROUP_new_by_curve_name(NID_secp256k1));
+    BnCtxPtr ctx(BN_CTX_new());
+    BnPtr order(BN_new());
+    SecretBnPtr priv_bn(
+        BN_bin2bn(reinterpret_cast<const unsigned char*>(priv_key_32.constData()), priv_key_32.size(), nullptr));
+    if (!group || !ctx || !order || !priv_bn) {
+        return out;
+    }
+    if (EC_GROUP_get_order(group.get(), order.get(), ctx.get()) != 1) {
+        return out;
+    }
+    if (BN_is_zero(priv_bn.get()) || BN_cmp(priv_bn.get(), order.get()) >= 0) {
+        return out;
+    }
 
-    ECDSA_SIG* sig = ECDSA_do_sign(reinterpret_cast<const unsigned char*>(digest.constData()), digest.size(), key);
-    if (!sig) {
-        EC_POINT_free(pub);
-        BN_free(bn);
-        EC_KEY_free(key);
+    // Derive uncompressed public key for EVP_PKEY import, v recovery, and address.
+    EcPointPtr pub(EC_POINT_new(group.get()));
+    if (!pub || EC_POINT_mul(group.get(), pub.get(), priv_bn.get(), nullptr, nullptr, ctx.get()) != 1) {
+        return out;
+    }
+    unsigned char pubbuf[65];
+    const size_t publen =
+        EC_POINT_point2oct(group.get(), pub.get(), POINT_CONVERSION_UNCOMPRESSED, pubbuf, sizeof(pubbuf), ctx.get());
+    if (publen != sizeof(pubbuf)) {
+        return out;
+    }
+
+    // Build EVP_PKEY for secp256k1 using OpenSSL 3+ provider APIs.
+    OsslParamBldPtr bld(OSSL_PARAM_BLD_new());
+    if (!bld || OSSL_PARAM_BLD_push_utf8_string(bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, SN_secp256k1, 0) != 1 ||
+        OSSL_PARAM_BLD_push_BN(bld.get(), OSSL_PKEY_PARAM_PRIV_KEY, priv_bn.get()) != 1 ||
+        OSSL_PARAM_BLD_push_octet_string(bld.get(), OSSL_PKEY_PARAM_PUB_KEY, pubbuf, publen) != 1) {
+        return out;
+    }
+    OsslParamPtr params(OSSL_PARAM_BLD_to_param(bld.get()));
+    EvpPkeyCtxPtr key_ctx(EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr));
+    EVP_PKEY* raw_pkey = nullptr;
+    if (!params || !key_ctx || EVP_PKEY_fromdata_init(key_ctx.get()) != 1 ||
+        EVP_PKEY_fromdata(key_ctx.get(), &raw_pkey, EVP_PKEY_KEYPAIR, params.get()) != 1 || !raw_pkey) {
+        return out;
+    }
+    EvpPkeyPtr pkey(raw_pkey);
+
+    // Sign the 32-byte prehashed digest via EVP_PKEY_sign (DER-encoded ECDSA-Sig-Value).
+    EvpPkeyCtxPtr sign_ctx(EVP_PKEY_CTX_new_from_pkey(nullptr, pkey.get(), nullptr));
+    if (!sign_ctx || EVP_PKEY_sign_init(sign_ctx.get()) != 1) {
+        return out;
+    }
+#ifdef OSSL_SIGNATURE_PARAM_NONCE_TYPE
+    unsigned int nonce_type = 1; // RFC 6979 deterministic k
+    char digest_name[] = "SHA256";
+    OSSL_PARAM sign_params[] = {
+        OSSL_PARAM_construct_uint(OSSL_SIGNATURE_PARAM_NONCE_TYPE, &nonce_type),
+        OSSL_PARAM_construct_utf8_string(OSSL_SIGNATURE_PARAM_DIGEST, digest_name, 0),
+        OSSL_PARAM_construct_end(),
+    };
+    if (EVP_PKEY_CTX_set_params(sign_ctx.get(), sign_params) != 1) {
+        return out;
+    }
+#endif
+
+    const auto* digest_ptr = reinterpret_cast<const unsigned char*>(digest.constData());
+    const auto digest_len = static_cast<size_t>(digest.size());
+    size_t der_len = 0;
+    if (EVP_PKEY_sign(sign_ctx.get(), nullptr, &der_len, digest_ptr, digest_len) != 1 || der_len == 0) {
+        return out;
+    }
+    std::vector<unsigned char> der(der_len);
+    if (EVP_PKEY_sign(sign_ctx.get(), der.data(), &der_len, digest_ptr, digest_len) != 1) {
+        return out;
+    }
+    der.resize(der_len);
+
+    const unsigned char* p = der.data();
+    EcdsaSigPtr sig(d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(der.size())));
+    if (!sig || p != der.data() + der.size()) {
         return out;
     }
 
     const BIGNUM* r_bn = nullptr;
     const BIGNUM* s_bn = nullptr;
-    ECDSA_SIG_get0(sig, &r_bn, &s_bn);
+    ECDSA_SIG_get0(sig.get(), &r_bn, &s_bn);
+    if (!r_bn || !s_bn) {
+        return out;
+    }
 
-    // Low-s normalisation (EIP-2): reject high-s signatures.
-    BIGNUM* order = BN_new();
-    EC_GROUP_get_order(EC_KEY_get0_group(key), order, nullptr);
-    BIGNUM* half = BN_dup(order);
-    BN_rshift1(half, half);
-    BIGNUM* s_normal = BN_dup(s_bn);
-    if (BN_cmp(s_bn, half) > 0) {
-        BN_sub(s_normal, order, s_bn);
+    // Low-s normalisation (EIP-2): flip high-s signatures to order - s.
+    BnPtr half(BN_dup(order.get()));
+    BnPtr s_normal(BN_dup(s_bn));
+    if (!half || !s_normal || BN_rshift1(half.get(), half.get()) != 1) {
+        return out;
+    }
+    if (BN_cmp(s_bn, half.get()) > 0 && BN_sub(s_normal.get(), order.get(), s_bn) != 1) {
+        return out;
     }
 
     // Pad r/s to 32 bytes left-zero.
     out.r = QByteArray(32, 0);
     out.s = QByteArray(32, 0);
-    int rlen = BN_num_bytes(r_bn);
-    int slen = BN_num_bytes(s_normal);
-    BN_bn2bin(r_bn, reinterpret_cast<unsigned char*>(out.r.data()) + (32 - rlen));
-    BN_bn2bin(s_normal, reinterpret_cast<unsigned char*>(out.s.data()) + (32 - slen));
+    if (BN_bn2binpad(r_bn, reinterpret_cast<unsigned char*>(out.r.data()), 32) != 32 ||
+        BN_bn2binpad(s_normal.get(), reinterpret_cast<unsigned char*>(out.s.data()), 32) != 32) {
+        out.r.clear();
+        out.s.clear();
+        return out;
+    }
 
-    // v (recovery id): 27 or 28 depending on the parity of the R point. It used to be
-    // hardcoded to 27, which is right only ~half the time (measured 92/200 random
-    // signatures recovering to the true signer), so HL's ecrecover resolved a
-    // DIFFERENT address whenever the real recovery id was 28. Derive it instead:
-    // recover the public key for recid 0 and 1 from the FINAL (r, low-s) pair —
-    // low-s normalisation flips the parity, so it must be tried after it — and keep
-    // the one that matches the signer's key. If neither matches, fail closed (empty
-    // r/s => sign_action() reports "ecdsa_sign failed") rather than emit a signature
-    // that recovers to the wrong address.
+    // v (recovery id): 27 or 28 depending on the parity of the R point. Recover
+    // the public key for recid 0 and 1 from the FINAL (r, low-s) pair — low-s
+    // normalisation flips the parity, so it must be tried after it — and keep
+    // the one that matches the signer's key. Fail closed if neither matches.
     //
     // NOTE: this makes the ECDSA primitive correct; it does NOT make the live path
     // ready. The action hashing is still canonical-JSON, not HL's msgpack scheme
     // (see the header comment), so is_wired() deliberately stays false and
     // HyperliquidVenue::place_order stays gated.
     int recid = -1;
-    if (BN_CTX* ctx = BN_CTX_new()) {
-        for (int cand = 0; cand < 2 && recid < 0; ++cand) {
-            if (hl_recid_matches(EC_KEY_get0_group(key), order, r_bn, s_normal,
-                                 reinterpret_cast<const unsigned char*>(digest.constData()), digest.size(), cand, pub,
-                                 ctx))
-                recid = cand;
+    for (int cand = 0; cand < 2 && recid < 0; ++cand) {
+        if (hl_recid_matches(group.get(), order.get(), r_bn, s_normal.get(), digest_ptr, digest.size(), cand, pub.get(),
+                             ctx.get())) {
+            recid = cand;
         }
-        BN_CTX_free(ctx);
     }
     if (recid < 0) {
         out.r.clear();
         out.s.clear();
         out.v = 0;
-    } else {
-        out.v = static_cast<uint8_t>(27 + recid);
+        return out;
     }
+    out.v = static_cast<uint8_t>(27 + recid);
 
     // Compute signer address = last 20 bytes of keccak256(uncompressed pubkey[1:]).
-    unsigned char pubbuf[65];
-    size_t publen =
-        EC_POINT_point2oct(EC_KEY_get0_group(key), pub, POINT_CONVERSION_UNCOMPRESSED, pubbuf, sizeof(pubbuf), nullptr);
-    if (publen == 65) {
-        QByteArray pub_no_prefix(reinterpret_cast<const char*>(pubbuf + 1), 64);
-        QByteArray addr_hash = keccak256(pub_no_prefix);
-        QByteArray addr = addr_hash.right(20);
-        out.signer_address = bytes_to_hex_prefixed(addr);
-    }
-
-    BN_free(s_normal);
-    BN_free(half);
-    BN_free(order);
-    ECDSA_SIG_free(sig);
-    EC_POINT_free(pub);
-    BN_free(bn);
-    EC_KEY_free(key);
+    QByteArray pub_no_prefix(reinterpret_cast<const char*>(pubbuf + 1), 64);
+    QByteArray addr_hash = keccak256(pub_no_prefix);
+    out.signer_address = bytes_to_hex_prefixed(addr_hash.right(20));
     return out;
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-#    pragma GCC diagnostic pop
-#elif defined(_MSC_VER)
-#    pragma warning(pop)
-#endif
 
 } // namespace
 
