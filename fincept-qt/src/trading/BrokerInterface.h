@@ -543,10 +543,23 @@ class IBroker {
     /// Market depth (Level 2 bid/ask). Default: not supported.
     virtual ApiResponse<MarketDepth> get_market_depth(const BrokerCredentials& creds, const QString& symbol,
                                                       const QString& exchange) {
-        Q_UNUSED(creds);
-        Q_UNUSED(symbol);
-        Q_UNUSED(exchange);
-        return {false, std::nullopt, "Market depth not supported for this broker"};
+        const QString query = exchange.isEmpty() || symbol.contains(':') ? symbol : (exchange + ":" + symbol);
+        auto qres = get_quotes(creds, {query});
+        if (!qres.success || !qres.data.has_value() || qres.data->isEmpty())
+            return {false, std::nullopt, qres.error.isEmpty() ? "Market depth unavailable" : qres.error};
+
+        const BrokerQuote& q = qres.data->first();
+        MarketDepth depth;
+        depth.symbol = symbol;
+        depth.exchange = exchange;
+        depth.ltp = q.ltp;
+        depth.volume = q.volume;
+        depth.oi = static_cast<double>(q.oi);
+        if (q.bid > 0)
+            depth.bids.append(DepthLevel{q.bid, static_cast<int>(q.bid_size), 1});
+        if (q.ask > 0)
+            depth.asks.append(DepthLevel{q.ask, static_cast<int>(q.ask_size), 1});
+        return {true, depth, ""};
     }
 
     /// Option chain for an underlying. Default: not supported.

@@ -5,6 +5,8 @@
 #include "trading/brokers/angelone/AngelOneBroker.h"
 #include "trading/brokers/dhan/DhanBroker.h"
 #include "trading/brokers/fyers/FyersBroker.h"
+#include "trading/brokers/ibkr/IBKRBroker.h"
+#include "trading/brokers/kotak/KotakBroker.h"
 #include "trading/brokers/tradier/TradierBroker.h"
 #include "trading/brokers/upstox/UpstoxBroker.h"
 #include "trading/brokers/zerodha/ZerodhaBroker.h"
@@ -20,6 +22,8 @@ using fincept::trading::BrokerHttp;
 using fincept::trading::BrokerHttpResponse;
 using fincept::trading::DhanBroker;
 using fincept::trading::FyersBroker;
+using fincept::trading::IBKRBroker;
+using fincept::trading::KotakBroker;
 using fincept::trading::OrderSide;
 using fincept::trading::OrderType;
 using fincept::trading::ProductType;
@@ -436,6 +440,55 @@ class TestBrokerAdapters : public QObject {
             QCOMPARE(res.data->first().strike_price, 24000.0);
             QCOMPARE(res.data->first().ce_quote.ltp, 170.0);
             QCOMPARE(res.data->first().pe_quote.ltp, 88.0);
+        }
+    }
+
+    void test_market_depth_kotak_and_ibkr() {
+        MockGuard guard;
+
+        // 1. Kotak Neo 5-level depth
+        {
+            KotakBroker broker;
+            auto creds = make_creds(QStringLiteral("kotak"));
+            creds.access_token = QStringLiteral("tok:::sid:::https://gw.kotak.test:::acc");
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.raw_body = QStringLiteral(
+                    R"([{"ltp":"2500.5","last_volume":"12000","depth":{"buy":[{"price":"2500.0","quantity":"100","orders":"4"}],"sell":[{"price":"2501.0","quantity":"80","orders":"3"}]}}])");
+                return r;
+            });
+            auto res = broker.get_market_depth(creds, QStringLiteral("RELIANCE"), QStringLiteral("NSE"));
+            QVERIFY(res.success && res.data.has_value());
+            QCOMPARE(res.data->ltp, 2500.5);
+            QCOMPARE(res.data->bids.size(), 1);
+            QCOMPARE(res.data->bids.first().price, 2500.0);
+            QCOMPARE(res.data->asks.first().quantity, 80);
+        }
+
+        // 2. IBKR snapshot depth
+        {
+            IBKRBroker broker;
+            auto creds = make_creds(QStringLiteral("ibkr"));
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.raw_body = QStringLiteral(
+                    R"([{"conid":265598,"31":"195.25","84":"195.20","88":"300","86":"195.30","85":"250","87":"500000"}])");
+                return r;
+            });
+            auto res = broker.get_market_depth(creds, QStringLiteral("NASDAQ:AAPL:265598"), QStringLiteral("NASDAQ"));
+            QVERIFY(res.success && res.data.has_value());
+            QCOMPARE(res.data->ltp, 195.25);
+            QCOMPARE(res.data->bids.size(), 1);
+            QCOMPARE(res.data->bids.first().price, 195.20);
+            QCOMPARE(res.data->asks.first().price, 195.30);
         }
     }
 };

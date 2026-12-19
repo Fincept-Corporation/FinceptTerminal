@@ -1285,6 +1285,8 @@ fincept_add_test(tst_broker_adapters
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/alpaca/AlpacaBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/angelone/AngelOneBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/dhan/DhanBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/kotak/KotakBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/ibkr/IBKRBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
 target_link_libraries(tst_broker_adapters PRIVATE Qt6::Network)
 
