@@ -9,6 +9,8 @@
 #include <QMap>
 #include <QString>
 
+#include <functional>
+
 namespace fincept::trading {
 
 struct BrokerHttpResponse {
@@ -62,6 +64,12 @@ class BrokerHttp {
     BrokerHttpResponse send(const QString& method, const QString& url, const QByteArray& body,
                             const QString& content_type, const QMap<QString, QString>& headers = {});
 
+    using RequestHandler =
+        std::function<BrokerHttpResponse(const QString& method, const QString& url, const QByteArray& body,
+                                         const QString& content_type, const QMap<QString, QString>& headers)>;
+    void set_request_handler(RequestHandler handler);
+    void clear_request_handler();
+
     // Timeout in ms (default 8s — tight enough to surface network issues fast,
     // long enough to tolerate a cold TLS handshake).
     void set_timeout(int ms) { timeout_ms_ = ms; }
@@ -70,6 +78,7 @@ class BrokerHttp {
     BrokerHttp() = default;
     BrokerHttpResponse execute(const QString& method, const QString& url, const QByteArray& body,
                                const QString& content_type, const QMap<QString, QString>& headers);
+    RequestHandler request_handler_;
     int timeout_ms_ = 8000;
 };
 

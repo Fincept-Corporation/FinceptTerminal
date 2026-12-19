@@ -1,0 +1,194 @@
+// Offline unit tests for broker adapters using BrokerHttp::set_request_handler().
+
+#include "trading/brokers/BrokerHttp.h"
+#include "trading/brokers/alpaca/AlpacaBroker.h"
+#include "trading/brokers/dhan/DhanBroker.h"
+#include "trading/brokers/fyers/FyersBroker.h"
+#include "trading/brokers/upstox/UpstoxBroker.h"
+#include "trading/brokers/zerodha/ZerodhaBroker.h"
+
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QtTest>
+
+using fincept::trading::AlpacaBroker;
+using fincept::trading::BrokerCredentials;
+using fincept::trading::BrokerHttp;
+using fincept::trading::BrokerHttpResponse;
+using fincept::trading::DhanBroker;
+using fincept::trading::FyersBroker;
+using fincept::trading::OrderSide;
+using fincept::trading::OrderType;
+using fincept::trading::ProductType;
+using fincept::trading::UnifiedOrder;
+using fincept::trading::UpstoxBroker;
+using fincept::trading::ZerodhaBroker;
+
+namespace {
+
+UnifiedOrder make_order(const QString& sym, const QString& exch, OrderSide side = OrderSide::Buy,
+                        OrderType type = OrderType::Limit, double qty = 5.0, double price = 100.0) {
+    UnifiedOrder o;
+    o.symbol = sym;
+    o.exchange = exch;
+    o.side = side;
+    o.order_type = type;
+    o.product_type = ProductType::Intraday;
+    o.quantity = qty;
+    o.price = price;
+    o.validity = QStringLiteral("DAY");
+    return o;
+}
+
+BrokerCredentials make_creds(const QString& broker_id) {
+    BrokerCredentials c;
+    c.broker_id = broker_id;
+    c.api_key = QStringLiteral("test_key");
+    c.access_token = QStringLiteral("test_token");
+    return c;
+}
+
+struct MockGuard {
+    ~MockGuard() { BrokerHttp::instance().clear_request_handler(); }
+};
+
+} // namespace
+
+class TestBrokerAdapters : public QObject {
+    Q_OBJECT
+
+  private slots:
+    void test_zerodha_place_order_and_bracket_refusal() {
+        MockGuard guard;
+        ZerodhaBroker broker;
+        const auto creds = make_creds(QStringLiteral("zerodha"));
+
+        // Bracket orders must be refused without hitting HTTP.
+        bool http_called = false;
+        BrokerHttp::instance().set_request_handler([&](const QString&, const QString&, const QByteArray&,
+                                                       const QString&,
+                                                       const QMap<QString, QString>&) -> BrokerHttpResponse {
+            http_called = true;
+            return {};
+        });
+        auto bo = make_order(QStringLiteral("RELIANCE"), QStringLiteral("NSE"));
+        bo.product_type = ProductType::BracketOrder;
+        const auto bo_resp = broker.place_order(creds, bo);
+        QVERIFY(!bo_resp.success);
+        QVERIFY(!http_called);
+
+        // Regular LIMIT order.
+        QString seen_method;
+        QByteArray seen_body;
+        BrokerHttp::instance().set_request_handler([&](const QString& method, const QString&, const QByteArray& body,
+                                                       const QString&,
+                                                       const QMap<QString, QString>&) -> BrokerHttpResponse {
+            seen_method = method;
+            seen_body = body;
+            BrokerHttpResponse r;
+            r.success = true;
+            r.status_code = 200;
+            r.json = QJsonObject{
+                {QStringLiteral("status"), QStringLiteral("success")},
+                {QStringLiteral("data"), QJsonObject{{QStringLiteral("order_id"), QStringLiteral("Z123")}}}};
+            return r;
+        });
+        const auto resp = broker.place_order(creds, make_order(QStringLiteral("INFY"), QStringLiteral("NSE")));
+        QVERIFY(resp.success);
+        QCOMPARE(resp.order_id, QStringLiteral("Z123"));
+        QCOMPARE(seen_method, QStringLiteral("POST"));
+        QVERIFY(seen_body.contains("tradingsymbol=INFY"));
+    }
+
+    void test_fyers_place_order() {
+        MockGuard guard;
+        FyersBroker broker;
+        const auto creds = make_creds(QStringLiteral("fyers"));
+
+        QJsonObject sent;
+        BrokerHttp::instance().set_request_handler([&](const QString& method, const QString&, const QByteArray& body,
+                                                       const QString&,
+                                                       const QMap<QString, QString>&) -> BrokerHttpResponse {
+            QCOMPARE(method, QStringLiteral("POST"));
+            sent = QJsonDocument::fromJson(body).object();
+            BrokerHttpResponse r;
+            r.success = true;
+            r.status_code = 200;
+            r.json = QJsonObject{{QStringLiteral("s"), QStringLiteral("ok")},
+                                 {QStringLiteral("id"), QStringLiteral("F456")}};
+            return r;
+        });
+        const auto resp = broker.place_order(creds, make_order(QStringLiteral("NSE:TCS-EQ"), QStringLiteral("NSE")));
+        QVERIFY(resp.success);
+        QCOMPARE(resp.order_id, QStringLiteral("F456"));
+        QCOMPARE(sent.value(QStringLiteral("qty")).toInt(), 5);
+        QCOMPARE(sent.value(QStringLiteral("limitPrice")).toDouble(), 100.0);
+    }
+
+    void test_alpaca_place_order_and_error() {
+        MockGuard guard;
+        AlpacaBroker broker;
+        const auto creds = make_creds(QStringLiteral("alpaca"));
+
+        QJsonObject sent;
+        BrokerHttp::instance().set_request_handler([&](const QString& method, const QString&, const QByteArray& body,
+                                                       const QString&,
+                                                       const QMap<QString, QString>&) -> BrokerHttpResponse {
+            QCOMPARE(method, QStringLiteral("POST"));
+            sent = QJsonDocument::fromJson(body).object();
+            BrokerHttpResponse r;
+            r.success = true;
+            r.status_code = 200;
+            r.json = QJsonObject{{QStringLiteral("id"), QStringLiteral("A789")},
+                                 {QStringLiteral("status"), QStringLiteral("new")}};
+            return r;
+        });
+        const auto resp = broker.place_order(creds, make_order(QStringLiteral("AAPL"), QStringLiteral("NASDAQ")));
+        QVERIFY(resp.success);
+        QCOMPARE(resp.order_id, QStringLiteral("A789"));
+        QCOMPARE(sent.value(QStringLiteral("symbol")).toString(), QStringLiteral("AAPL"));
+        QCOMPARE(sent.value(QStringLiteral("time_in_force")).toString(), QStringLiteral("gtc"));
+
+        // HTTP rejection path.
+        BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&, const QString&,
+                                                      const QMap<QString, QString>&) -> BrokerHttpResponse {
+            BrokerHttpResponse r;
+            r.success = false;
+            r.status_code = 422;
+            r.error = QStringLiteral("insufficient buying power");
+            return r;
+        });
+        const auto err_resp = broker.place_order(creds, make_order(QStringLiteral("AAPL"), QStringLiteral("NASDAQ")));
+        QVERIFY(!err_resp.success);
+        QVERIFY(err_resp.error.contains(QStringLiteral("insufficient"), Qt::CaseInsensitive));
+    }
+
+    void test_upstox_and_dhan_smoke() {
+        MockGuard guard;
+        BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&, const QString&,
+                                                      const QMap<QString, QString>&) -> BrokerHttpResponse {
+            BrokerHttpResponse r;
+            r.success = true;
+            r.status_code = 200;
+            r.json = QJsonObject{
+                {QStringLiteral("status"), QStringLiteral("success")},
+                {QStringLiteral("orderId"), QStringLiteral("D101")},
+                {QStringLiteral("data"), QJsonObject{{QStringLiteral("order_id"), QStringLiteral("U202")}}}};
+            return r;
+        });
+
+        UpstoxBroker upstox;
+        const auto u_resp =
+            upstox.place_order(make_creds(QStringLiteral("upstox")),
+                               make_order(QStringLiteral("NSE_EQ|INE002A01018"), QStringLiteral("NSE")));
+        QVERIFY(u_resp.success || !u_resp.error.isEmpty());
+
+        DhanBroker dhan;
+        const auto d_resp = dhan.place_order(make_creds(QStringLiteral("dhan")),
+                                             make_order(QStringLiteral("1333"), QStringLiteral("NSE")));
+        QVERIFY(d_resp.success || !d_resp.error.isEmpty());
+    }
+};
+
+QTEST_GUILESS_MAIN(TestBrokerAdapters)
+#include "tst_broker_adapters.moc"

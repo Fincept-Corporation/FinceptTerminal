@@ -121,8 +121,35 @@ BrokerHttpResponse BrokerHttp::send(const QString& method, const QString& url, c
     return execute(method, url, body, content_type, headers);
 }
 
+namespace {
+QMutex g_broker_http_mock_mutex;
+}
+
+void BrokerHttp::set_request_handler(RequestHandler handler) {
+    QMutexLocker lock(&g_broker_http_mock_mutex);
+    request_handler_ = std::move(handler);
+}
+
+void BrokerHttp::clear_request_handler() {
+    QMutexLocker lock(&g_broker_http_mock_mutex);
+    request_handler_ = nullptr;
+}
+
 BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url, const QByteArray& body,
                                        const QString& content_type, const QMap<QString, QString>& headers) {
+    RequestHandler mock_handler;
+    {
+        QMutexLocker lock(&g_broker_http_mock_mutex);
+        mock_handler = request_handler_;
+    }
+    if (mock_handler) {
+        BrokerHttpResponse mock_resp = mock_handler(method, url, body, content_type, headers);
+        if (mock_resp.error.isEmpty() && !mock_resp.success && mock_resp.status_code >= 200 &&
+            mock_resp.status_code < 300)
+            mock_resp.success = true;
+        return mock_resp;
+    }
+
     // One QNetworkAccessManager per worker thread so TLS/TCP connections are
     // reused across calls (keep-alive), instead of being created and torn down
     // for each request. Removed the global mutex — QNAM handles its own queueing
@@ -175,10 +202,9 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
     }
 
     if (!reply) {
-        LOG_ERROR(kBrokerHttpTag, logf("Broker request could not be created",
-                                       {{"method", method},
-                                        {"host", req_url.host()},
-                                        {"path", broker_http_log_path(req_url)}}));
+        LOG_ERROR(kBrokerHttpTag,
+                  logf("Broker request could not be created",
+                       {{"method", method}, {"host", req_url.host()}, {"path", broker_http_log_path(req_url)}}));
         return {false, 0, {}, "", "Failed to create network request"};
     }
 
@@ -214,16 +240,15 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
     // keeps timing out writes one line a minute while an order endpoint keeps its own key
     // (order outcomes are also in the audit trail written by UnifiedTrading).
     auto log_timeout = [&]() {
-        LOG_ERROR_RL(kBrokerHttpTag,
-                     method + QLatin1Char(' ') + req_url.host() + broker_http_log_path(req_url) +
-                         QStringLiteral("|timeout"),
-                     60000,
-                     logf("Broker request timed out, outcome unknown",
-                          {{"method", method},
-                           {"host", req_url.host()},
-                           {"path", broker_http_log_path(req_url)},
-                           {"timeout_ms", timeout_ms_},
-                           {"duration_ms", static_cast<qint64>(elapsed_ms)}}));
+        LOG_ERROR_RL(
+            kBrokerHttpTag,
+            method + QLatin1Char(' ') + req_url.host() + broker_http_log_path(req_url) + QStringLiteral("|timeout"),
+            60000,
+            logf("Broker request timed out, outcome unknown", {{"method", method},
+                                                               {"host", req_url.host()},
+                                                               {"path", broker_http_log_path(req_url)},
+                                                               {"timeout_ms", timeout_ms_},
+                                                               {"duration_ms", static_cast<qint64>(elapsed_ms)}}));
     };
 
     if (timer.isActive()) {
@@ -256,17 +281,17 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
             log_timeout();
         } else {
             // Offline: every poll fails the same way — one line a minute per endpoint and error.
-            LOG_ERROR_RL(kBrokerHttpTag,
-                         method + QLatin1Char(' ') + req_url.host() + broker_http_log_path(req_url) +
-                             QLatin1Char('|') + QString::number(static_cast<int>(reply->error())),
-                         60000,
-                         logf("Broker request failed at transport level",
-                              {{"method", method},
-                               {"host", req_url.host()},
-                               {"path", broker_http_log_path(req_url)},
-                               {"qt_error", static_cast<int>(reply->error())},
-                               {"duration_ms", static_cast<qint64>(elapsed_ms)},
-                               {"error", result.error}}));
+            LOG_ERROR_RL(
+                kBrokerHttpTag,
+                method + QLatin1Char(' ') + req_url.host() + broker_http_log_path(req_url) + QLatin1Char('|') +
+                    QString::number(static_cast<int>(reply->error())),
+                60000,
+                logf("Broker request failed at transport level", {{"method", method},
+                                                                  {"host", req_url.host()},
+                                                                  {"path", broker_http_log_path(req_url)},
+                                                                  {"qt_error", static_cast<int>(reply->error())},
+                                                                  {"duration_ms", static_cast<qint64>(elapsed_ms)},
+                                                                  {"error", result.error}}));
         }
         reply->deleteLater();
         return result;
@@ -303,17 +328,16 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
                            .arg(parseErr.errorString())
                            .arg(parseErr.offset);
         // Never the body — its size and where parsing stopped.
-        LOG_ERROR_RL(kBrokerHttpTag,
-                     method + QLatin1Char(' ') + req_url.host() + broker_http_log_path(req_url) +
-                         QStringLiteral("|json"),
-                     60000,
-                     logf("Broker returned malformed JSON", {{"method", method},
-                                                             {"host", req_url.host()},
-                                                             {"path", broker_http_log_path(req_url)},
-                                                             {"status", result.status_code},
-                                                             {"offset", parseErr.offset},
-                                                             {"bytes", body_bytes.size()},
-                                                             {"error", parseErr.errorString()}}));
+        LOG_ERROR_RL(
+            kBrokerHttpTag,
+            method + QLatin1Char(' ') + req_url.host() + broker_http_log_path(req_url) + QStringLiteral("|json"), 60000,
+            logf("Broker returned malformed JSON", {{"method", method},
+                                                    {"host", req_url.host()},
+                                                    {"path", broker_http_log_path(req_url)},
+                                                    {"status", result.status_code},
+                                                    {"offset", parseErr.offset},
+                                                    {"bytes", body_bytes.size()},
+                                                    {"error", parseErr.errorString()}}));
     }
 
     if (!result.success && result.error.isEmpty()) {
