@@ -1,5 +1,11 @@
 #include "storage/HistoricalDataStore.h"
 
+#ifdef FINCEPT_HAS_ARROW_PARQUET
+#    include <arrow/api.h>
+#    include <arrow/io/file.h>
+#    include <parquet/arrow/writer.h>
+#endif
+
 #include "core/logging/Logger.h"
 #include "core/privacy/LogRedact.h"
 #include "storage/sqlite/Database.h"
@@ -314,17 +320,84 @@ bool HistoricalDataStore::export_csv(const QString& symbol, const QString& excha
            << ',' << c.volume << ',' << c.oi << '\n';
     }
     f.close();
-    LOG_INFO("Historify", QString("CSV exported rows=%1 path=%2").arg(candles.size()).arg(privacy::redact_home(file_path)));
+    LOG_INFO("Historify",
+             QString("CSV exported rows=%1 path=%2").arg(candles.size()).arg(privacy::redact_home(file_path)));
     return true;
 }
 
 bool HistoricalDataStore::export_parquet(const QString& symbol, const QString& exchange, const QString& interval,
                                          const QString& file_path, qint64 from_ms, qint64 to_ms) const {
-    // TODO(parquet): no Arrow/Parquet library is vendored. Downgrade to CSV and
-    // warn so the caller still gets data. Replace with a real Parquet writer
-    // once Arrow/Parquet is added to the build.
-    LOG_WARN("Historify", logf("Parquet export not available, writing CSV instead", {{"path", log_path(file_path)}}));
+#ifdef FINCEPT_HAS_ARROW_PARQUET
+    const QVector<trading::BrokerCandle> candles = get_candles(symbol, exchange, interval, from_ms, to_ms);
+
+    arrow::Int64Builder ts_builder;
+    arrow::DoubleBuilder open_builder;
+    arrow::DoubleBuilder high_builder;
+    arrow::DoubleBuilder low_builder;
+    arrow::DoubleBuilder close_builder;
+    arrow::DoubleBuilder vol_builder;
+    arrow::DoubleBuilder oi_builder;
+
+    auto check_status = [&](const arrow::Status& st, const char* step) -> bool {
+        if (st.ok())
+            return true;
+        LOG_ERROR("Historify", QString("Parquet export failed at %1 path=%2 error=" % 3 "")
+                                   .arg(QString::fromLatin1(step), privacy::redact_home(file_path),
+                                        QString::fromStdString(st.ToString())));
+        return false;
+    };
+
+    for (const auto& c : candles) {
+        if (!check_status(ts_builder.Append(static_cast<int64_t>(c.timestamp)), "timestamp") ||
+            !check_status(open_builder.Append(c.open), "open") || !check_status(high_builder.Append(c.high), "high") ||
+            !check_status(low_builder.Append(c.low), "low") || !check_status(close_builder.Append(c.close), "close") ||
+            !check_status(vol_builder.Append(c.volume), "volume") || !check_status(oi_builder.Append(c.oi), "oi")) {
+            return false;
+        }
+    }
+
+    std::shared_ptr<arrow::Array> ts_arr, open_arr, high_arr, low_arr, close_arr, vol_arr, oi_arr;
+    if (!check_status(ts_builder.Finish(&ts_arr), "finish_ts") ||
+        !check_status(open_builder.Finish(&open_arr), "finish_open") ||
+        !check_status(high_builder.Finish(&high_arr), "finish_high") ||
+        !check_status(low_builder.Finish(&low_arr), "finish_low") ||
+        !check_status(close_builder.Finish(&close_arr), "finish_close") ||
+        !check_status(vol_builder.Finish(&vol_arr), "finish_vol") ||
+        !check_status(oi_builder.Finish(&oi_arr), "finish_oi")) {
+        return false;
+    }
+
+    auto schema = arrow::schema({
+        arrow::field("timestamp", arrow::int64()),
+        arrow::field("open", arrow::float64()),
+        arrow::field("high", arrow::float64()),
+        arrow::field("low", arrow::float64()),
+        arrow::field("close", arrow::float64()),
+        arrow::field("volume", arrow::float64()),
+        arrow::field("oi", arrow::float64()),
+    });
+    auto table = arrow::Table::Make(schema, {ts_arr, open_arr, high_arr, low_arr, close_arr, vol_arr, oi_arr});
+
+    auto outfile_res = arrow::io::FileOutputStream::Open(file_path.toStdString());
+    if (!outfile_res.ok()) {
+        LOG_ERROR("Historify",
+                  QString("Parquet export failed to open file path=%1 error=" % 2 "")
+                      .arg(privacy::redact_home(file_path), QString::fromStdString(outfile_res.status().ToString())));
+        return false;
+    }
+
+    auto write_st = parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *outfile_res, 65536);
+    if (!check_status(write_st, "write_table"))
+        return false;
+
+    LOG_INFO("Historify",
+             QString("Parquet exported rows=%1 path=%2").arg(candles.size()).arg(privacy::redact_home(file_path)));
+    return true;
+#else
+    LOG_WARN("Historify", logf("Parquet export disabled (build with -DFINCEPT_ENABLE_PARQUET=ON), writing CSV instead",
+                               {{"path", log_path(file_path)}}));
     return export_csv(symbol, exchange, interval, file_path, from_ms, to_ms);
+#endif
 }
 
 // ── Auto-download hook ──────────────────────────────────────────────────────────
@@ -394,9 +467,9 @@ int HistoricalDataStore::refresh_watchlist() {
                     ++ok;
             } else {
                 LOG_WARN("Historify", logf("Watchlist series refresh failed", {{"exchange", e.exchange},
-                                                                              {"symbol", e.symbol},
-                                                                              {"interval", e.interval},
-                                                                              {"error", resp.error}}));
+                                                                               {"symbol", e.symbol},
+                                                                               {"interval", e.interval},
+                                                                               {"error", resp.error}}));
             }
         }
         LOG_DEBUG("Historify", QString("refresh_watchlist: refreshed %1/%2 series").arg(ok).arg(work.size()));

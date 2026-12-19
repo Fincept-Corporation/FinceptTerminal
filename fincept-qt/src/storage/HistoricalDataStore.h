@@ -98,10 +98,9 @@ class HistoricalDataStore {
     bool export_csv(const QString& symbol, const QString& exchange, const QString& interval, const QString& file_path,
                     qint64 from_ms = 0, qint64 to_ms = 0) const;
 
-    /// TODO(parquet): true columnar Parquet export requires a parquet/arrow lib
-    /// (none is vendored). For now this writes CSV to `file_path` and logs a
-    /// warning that Parquet was downgraded to CSV. Wire a real Parquet writer
-    /// when Arrow/Parquet is added to the build.
+    /// Export candles to Apache Parquet when built with -DFINCEPT_ENABLE_PARQUET=ON.
+    /// When Arrow/Parquet is disabled at build time, logs a warning and falls back
+    /// to CSV so the caller still receives data.
     bool export_parquet(const QString& symbol, const QString& exchange, const QString& interval,
                         const QString& file_path, qint64 from_ms = 0, qint64 to_ms = 0) const;
 
