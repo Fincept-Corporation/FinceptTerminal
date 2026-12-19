@@ -759,4 +759,62 @@ ApiResponse<OrderMargin> TradierBroker::get_order_margins(const BrokerCredential
     return {true, estimate_order_margin(order), "", now_ts()};
 }
 
+ApiResponse<QVector<OptionChainEntry>> TradierBroker::get_option_chain(const BrokerCredentials& creds,
+                                                                       const QString& underlying,
+                                                                       const QString& exchange, const QString& expiry,
+                                                                       int strike_count) {
+    Q_UNUSED(exchange);
+    const QString url = QString("%1/v1/markets/options/chains?symbol=%2&expiration=%3&greeks=true")
+                            .arg(base(creds), QString::fromUtf8(QUrl::toPercentEncoding(underlying)),
+                                 QString::fromUtf8(QUrl::toPercentEncoding(expiry)));
+    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
+    if (!resp.success)
+        return {false, std::nullopt, checked_error(resp, "Tradier option chain request failed")};
+
+    const QJsonArray opts = normalize_array(resp.json.value("options").toObject().value("option"));
+    QMap<double, OptionChainEntry> by_strike;
+    for (const auto& v : opts) {
+        const QJsonObject o = v.toObject();
+        const double strike = o.value("strike").toDouble();
+        if (strike <= 0)
+            continue;
+        auto& entry = by_strike[strike];
+        entry.strike_price = strike;
+
+        BrokerQuote q;
+        q.symbol = o.value("symbol").toString();
+        q.ltp = o.value("last").toDouble();
+        q.open = o.value("open").toDouble();
+        q.high = o.value("high").toDouble();
+        q.low = o.value("low").toDouble();
+        q.close = o.value("close").toDouble();
+        q.volume = o.value("volume").toDouble();
+        q.bid = o.value("bid").toDouble();
+        q.ask = o.value("ask").toDouble();
+        q.bid_size = o.value("bidsize").toDouble();
+        q.ask_size = o.value("asksize").toDouble();
+        q.oi = static_cast<qint64>(o.value("open_interest").toDouble());
+
+        const QString opt_type = o.value("option_type").toString().toLower();
+        if (opt_type == "call") {
+            entry.ce_symbol = q.symbol;
+            entry.ce_quote = q;
+        } else if (opt_type == "put") {
+            entry.pe_symbol = q.symbol;
+            entry.pe_quote = q;
+        }
+    }
+
+    QVector<OptionChainEntry> out;
+    out.reserve(by_strike.size());
+    for (auto it = by_strike.cbegin(); it != by_strike.cend(); ++it)
+        out.append(it.value());
+
+    if (strike_count > 0 && out.size() > strike_count) {
+        const int start = qMax(0, (out.size() - strike_count) / 2);
+        out = out.mid(start, strike_count);
+    }
+    return {true, out, ""};
+}
+
 } // namespace fincept::trading

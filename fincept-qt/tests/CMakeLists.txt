@@ -1278,6 +1278,7 @@ fincept_add_test(tst_broker_adapters
     tst_broker_adapters.cpp
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/BrokerHttp.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/zerodha/ZerodhaBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/tradier/TradierBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/instruments/InstrumentService.h"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/fyers/FyersBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/upstox/UpstoxBroker.cpp"

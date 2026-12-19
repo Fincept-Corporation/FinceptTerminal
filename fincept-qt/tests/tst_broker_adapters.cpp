@@ -5,6 +5,7 @@
 #include "trading/brokers/angelone/AngelOneBroker.h"
 #include "trading/brokers/dhan/DhanBroker.h"
 #include "trading/brokers/fyers/FyersBroker.h"
+#include "trading/brokers/tradier/TradierBroker.h"
 #include "trading/brokers/upstox/UpstoxBroker.h"
 #include "trading/brokers/zerodha/ZerodhaBroker.h"
 
@@ -22,6 +23,7 @@ using fincept::trading::FyersBroker;
 using fincept::trading::OrderSide;
 using fincept::trading::OrderType;
 using fincept::trading::ProductType;
+using fincept::trading::TradierBroker;
 using fincept::trading::UnifiedOrder;
 using fincept::trading::UpstoxBroker;
 using fincept::trading::ZerodhaBroker;
@@ -286,6 +288,155 @@ class TestBrokerAdapters : public QObject {
         const auto err_resp = broker.place_order(creds, make_order(QStringLiteral("SBIN-EQ"), QStringLiteral("NSE")));
         QVERIFY(!err_resp.success);
         QVERIFY(err_resp.error.contains(QStringLiteral("Insufficient"), Qt::CaseInsensitive));
+    }
+
+    void test_option_chains_five_brokers() {
+        MockGuard guard;
+
+        // 1. Tradier
+        {
+            TradierBroker broker;
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.json = QJsonObject{
+                    {QStringLiteral("options"),
+                     QJsonObject{
+                         {QStringLiteral("option"),
+                          QJsonArray{QJsonObject{{QStringLiteral("symbol"), QStringLiteral("AAPL260116C00200000")},
+                                                 {QStringLiteral("strike"), 200.0},
+                                                 {QStringLiteral("option_type"), QStringLiteral("call")},
+                                                 {QStringLiteral("last"), 5.5},
+                                                 {QStringLiteral("open_interest"), 1200}},
+                                     QJsonObject{{QStringLiteral("symbol"), QStringLiteral("AAPL260116P00200000")},
+                                                 {QStringLiteral("strike"), 200.0},
+                                                 {QStringLiteral("option_type"), QStringLiteral("put")},
+                                                 {QStringLiteral("last"), 4.2},
+                                                 {QStringLiteral("open_interest"), 900}}}}}}};
+                return r;
+            });
+            auto res = broker.get_option_chain(make_creds(QStringLiteral("tradier")), QStringLiteral("AAPL"),
+                                               QStringLiteral("NASDAQ"), QStringLiteral("2026-01-16"));
+            QVERIFY(res.success && res.data.has_value());
+            QCOMPARE(res.data->size(), 1);
+            QCOMPARE(res.data->first().strike_price, 200.0);
+            QCOMPARE(res.data->first().ce_quote.ltp, 5.5);
+            QCOMPARE(res.data->first().pe_quote.ltp, 4.2);
+        }
+
+        // 2. Upstox
+        {
+            UpstoxBroker broker;
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.json = QJsonObject{
+                    {QStringLiteral("status"), QStringLiteral("success")},
+                    {QStringLiteral("data"),
+                     QJsonArray{QJsonObject{
+                         {QStringLiteral("strike_price"), 24000.0},
+                         {QStringLiteral("call_options"),
+                          QJsonObject{{QStringLiteral("instrument_key"), QStringLiteral("NSE_FO|1")},
+                                      {QStringLiteral("market_data"), QJsonObject{{QStringLiteral("ltp"), 150.0}}}}},
+                         {QStringLiteral("put_options"),
+                          QJsonObject{
+                              {QStringLiteral("instrument_key"), QStringLiteral("NSE_FO|2")},
+                              {QStringLiteral("market_data"), QJsonObject{{QStringLiteral("ltp"), 110.0}}}}}}}}};
+                return r;
+            });
+            auto res = broker.get_option_chain(make_creds(QStringLiteral("upstox")), QStringLiteral("Nifty 50"),
+                                               QStringLiteral("NSE_INDEX"), QStringLiteral("2026-01-29"));
+            QVERIFY(res.success && res.data.has_value());
+            QCOMPARE(res.data->size(), 1);
+            QCOMPARE(res.data->first().ce_quote.ltp, 150.0);
+            QCOMPARE(res.data->first().pe_quote.ltp, 110.0);
+        }
+
+        // 3. Fyers
+        {
+            FyersBroker broker;
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.json = QJsonObject{
+                    {QStringLiteral("s"), QStringLiteral("ok")},
+                    {QStringLiteral("data"),
+                     QJsonObject{{QStringLiteral("optionsChain"),
+                                  QJsonArray{QJsonObject{{QStringLiteral("symbol"), QStringLiteral("NSE:NIFTY24000CE")},
+                                                         {QStringLiteral("strike_price"), 24000.0},
+                                                         {QStringLiteral("option_type"), QStringLiteral("CE")},
+                                                         {QStringLiteral("ltp"), 145.0}}}}}}};
+                return r;
+            });
+            auto res = broker.get_option_chain(make_creds(QStringLiteral("fyers")), QStringLiteral("NIFTY50"),
+                                               QStringLiteral("NSE"), QString());
+            QVERIFY(res.success && res.data.has_value());
+            QCOMPARE(res.data->size(), 1);
+            QCOMPARE(res.data->first().ce_quote.ltp, 145.0);
+        }
+
+        // 4. Dhan
+        {
+            DhanBroker broker;
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.json = QJsonObject{
+                    {QStringLiteral("data"),
+                     QJsonObject{{QStringLiteral("oc"),
+                                  QJsonObject{{QStringLiteral("24000.000000"),
+                                               QJsonObject{{QStringLiteral("ce"),
+                                                            QJsonObject{{QStringLiteral("last_price"), 160.0}}},
+                                                           {QStringLiteral("pe"),
+                                                            QJsonObject{{QStringLiteral("last_price"), 95.0}}}}}}}}}};
+                return r;
+            });
+            auto res = broker.get_option_chain(make_creds(QStringLiteral("dhan")), QStringLiteral("13"),
+                                               QStringLiteral("IDX_I"), QStringLiteral("2026-01-29"));
+            QVERIFY(res.success && res.data.has_value());
+            QCOMPARE(res.data->size(), 1);
+            QCOMPARE(res.data->first().ce_quote.ltp, 160.0);
+            QCOMPARE(res.data->first().pe_quote.ltp, 95.0);
+        }
+
+        // 5. Zerodha
+        {
+            ZerodhaBroker broker;
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.json = QJsonObject{
+                    {QStringLiteral("status"), QStringLiteral("success")},
+                    {QStringLiteral("data"),
+                     QJsonObject{{QStringLiteral("NFO:NIFTY26JAN24000CE"),
+                                  QJsonObject{{QStringLiteral("last_price"), 170.0}, {QStringLiteral("oi"), 5000}}},
+                                 {QStringLiteral("NFO:NIFTY26JAN24000PE"),
+                                  QJsonObject{{QStringLiteral("last_price"), 88.0}, {QStringLiteral("oi"), 4500}}}}}};
+                return r;
+            });
+            auto res = broker.get_option_chain(make_creds(QStringLiteral("zerodha")), QStringLiteral("NIFTY"),
+                                               QStringLiteral("NFO"), QStringLiteral("26JAN"));
+            QVERIFY(res.success && res.data.has_value());
+            QCOMPARE(res.data->size(), 1);
+            QCOMPARE(res.data->first().strike_price, 24000.0);
+            QCOMPARE(res.data->first().ce_quote.ltp, 170.0);
+            QCOMPARE(res.data->first().pe_quote.ltp, 88.0);
+        }
     }
 };
 

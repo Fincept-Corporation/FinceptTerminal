@@ -297,8 +297,8 @@ ApiResponse<QJsonObject> ZerodhaBroker::modify_order(const BrokerCredentials& cr
         !is_token_expired(resp)) {
         const QString real = zerodha_lookup_variety(QString(base_url()), order_id, auth_headers(creds));
         if (!real.isEmpty() && real != variety)
-            resp = BrokerHttp::instance().put_form(QString("%1/orders/%2/%3").arg(base_url(), real, order_id),
-                                                   params, auth_headers(creds));
+            resp = BrokerHttp::instance().put_form(QString("%1/orders/%2/%3").arg(base_url(), real, order_id), params,
+                                                   auth_headers(creds));
     }
     int64_t ts = now_ts();
     if (!resp.success || resp.json.value("status").toString() != "success")
@@ -1043,6 +1043,78 @@ ApiResponse<MarketDepth> ZerodhaBroker::get_market_depth(const BrokerCredentials
     }
 
     return {true, md, "", ts};
+}
+
+ApiResponse<QVector<OptionChainEntry>> ZerodhaBroker::get_option_chain(const BrokerCredentials& creds,
+                                                                       const QString& underlying,
+                                                                       const QString& exchange, const QString& expiry,
+                                                                       int strike_count) {
+    const QString ex = exchange.isEmpty() ? QStringLiteral("NFO") : exchange;
+    const QString query_sym = QString("%1:%2%3").arg(ex, underlying, expiry);
+    auto resp = BrokerHttp::instance().get(
+        QString("%1/quote?i=%2").arg(base_url(), QString::fromUtf8(QUrl::toPercentEncoding(query_sym))),
+        auth_headers(creds));
+    if (!resp.success || resp.json.value("status").toString() != "success")
+        return {false, std::nullopt, checked_error(resp, "Zerodha option chain quote request failed")};
+
+    const QJsonObject data = resp.json.value("data").toObject();
+    static const QRegularExpression kOptRe(QStringLiteral(R"((\d+(?:\.\d+)?)(CE|PE)$)"),
+                                           QRegularExpression::CaseInsensitiveOption);
+
+    QMap<double, OptionChainEntry> by_strike;
+    for (auto it = data.constBegin(); it != data.constEnd(); ++it) {
+        const QString full_sym = it.key();
+        const QString sym = full_sym.contains(':') ? full_sym.section(':', 1) : full_sym;
+        const auto m = kOptRe.match(sym);
+        if (!m.hasMatch())
+            continue;
+        const double strike = m.captured(1).toDouble();
+        const QString opt_type = m.captured(2).toUpper();
+        const QJsonObject o = it.value().toObject();
+        const QJsonObject ohlc = o.value("ohlc").toObject();
+        const QJsonObject depth = o.value("depth").toObject();
+        const QJsonArray buy = depth.value("buy").toArray();
+        const QJsonArray sell = depth.value("sell").toArray();
+
+        BrokerQuote q;
+        q.symbol = sym;
+        q.ltp = o.value("last_price").toDouble();
+        q.open = ohlc.value("open").toDouble();
+        q.high = ohlc.value("high").toDouble();
+        q.low = ohlc.value("low").toDouble();
+        q.close = ohlc.value("close").toDouble();
+        q.volume = o.value("volume").toDouble();
+        q.oi = static_cast<qint64>(o.value("oi").toDouble());
+        if (!buy.isEmpty()) {
+            q.bid = buy.first().toObject().value("price").toDouble();
+            q.bid_size = buy.first().toObject().value("quantity").toDouble();
+        }
+        if (!sell.isEmpty()) {
+            q.ask = sell.first().toObject().value("price").toDouble();
+            q.ask_size = sell.first().toObject().value("quantity").toDouble();
+        }
+
+        auto& entry = by_strike[strike];
+        entry.strike_price = strike;
+        if (opt_type == "CE") {
+            entry.ce_symbol = sym;
+            entry.ce_quote = q;
+        } else {
+            entry.pe_symbol = sym;
+            entry.pe_quote = q;
+        }
+    }
+
+    QVector<OptionChainEntry> out;
+    out.reserve(by_strike.size());
+    for (auto it = by_strike.cbegin(); it != by_strike.cend(); ++it)
+        out.append(it.value());
+
+    if (strike_count > 0 && out.size() > strike_count) {
+        const int start = qMax(0, (out.size() - strike_count) / 2);
+        out = out.mid(start, strike_count);
+    }
+    return {true, out, ""};
 }
 
 } // namespace fincept::trading
