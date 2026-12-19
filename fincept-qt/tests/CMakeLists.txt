@@ -942,6 +942,7 @@ fincept_add_test(tst_mcp_ui_catalog
 # The MCP UI engine (src/mcp/core/Ui*.cpp) on real widgets, offscreen; the terminal is replaced by
 # tests/stubs/mcp_ui_host_fake.cpp (UiHost.h + the approval prompt). Refs, editors, tables, batches,
 # waits, modal dialogs, approvals / the one-order-step rule, secrets, snapshots, budgets, error codes.
+if(TARGET Qt6::WebEngineCore AND TARGET Qt6::WebEngineWidgets)
 fincept_add_test(tst_mcp_ui_engine
     tst_mcp_ui_engine.cpp
     stubs/mcp_ui_host_fake.cpp
@@ -965,6 +966,7 @@ fincept_add_test(tst_mcp_ui_engine
 target_link_libraries(tst_mcp_ui_engine PRIVATE Qt6::Widgets Qt6::Charts Qt6::Concurrent
     Qt6::WebEngineCore Qt6::WebEngineWidgets)
 set_tests_properties(tst_mcp_ui_engine PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
 
 # Data Sources / Data Mapping v2: the tabular model, the connector envelope (fincept_connector.py
 # contract), the text-format parsers and error classes; the mapping engine (casts, dates, periods,
@@ -1276,9 +1278,11 @@ fincept_add_test(tst_broker_adapters
     tst_broker_adapters.cpp
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/BrokerHttp.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/zerodha/ZerodhaBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/instruments/InstrumentService.h"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/fyers/FyersBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/upstox/UpstoxBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/alpaca/AlpacaBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/angelone/AngelOneBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/trading/brokers/dhan/DhanBroker.cpp"
     "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
 target_link_libraries(tst_broker_adapters PRIVATE Qt6::Network)
