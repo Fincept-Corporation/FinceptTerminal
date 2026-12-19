@@ -121,8 +121,35 @@ BrokerHttpResponse BrokerHttp::send(const QString& method, const QString& url, c
     return execute(method, url, body, content_type, headers);
 }
 
+namespace {
+QMutex g_broker_http_mock_mutex;
+}
+
+void BrokerHttp::set_request_handler(RequestHandler handler) {
+    QMutexLocker lock(&g_broker_http_mock_mutex);
+    request_handler_ = std::move(handler);
+}
+
+void BrokerHttp::clear_request_handler() {
+    QMutexLocker lock(&g_broker_http_mock_mutex);
+    request_handler_ = nullptr;
+}
+
 BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url, const QByteArray& body,
                                        const QString& content_type, const QMap<QString, QString>& headers) {
+    RequestHandler mock_handler;
+    {
+        QMutexLocker lock(&g_broker_http_mock_mutex);
+        mock_handler = request_handler_;
+    }
+    if (mock_handler) {
+        BrokerHttpResponse mock_resp = mock_handler(method, url, body, content_type, headers);
+        if (mock_resp.error.isEmpty() && !mock_resp.success && mock_resp.status_code >= 200 &&
+            mock_resp.status_code < 300)
+            mock_resp.success = true;
+        return mock_resp;
+    }
+
     // One QNetworkAccessManager per worker thread so TLS/TCP connections are
     // reused across calls (keep-alive), instead of being created and torn down
     // for each request. Removed the global mutex — QNAM handles its own queueing
