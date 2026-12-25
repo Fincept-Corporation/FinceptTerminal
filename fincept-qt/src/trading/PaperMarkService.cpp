@@ -177,6 +177,14 @@ void PaperMarkService::resync() {
             if (leg.valid)
                 legs.push_back({leg.underlying, leg.is_call, o.symbol});
         }
+        for (const auto& g : pt_gtt_list(acct.paper_portfolio_id, QStringLiteral("active"))) {
+            if (g.symbol.isEmpty())
+                continue;
+            syms << g.symbol;
+            const auto leg = fyers_parse_option(g.symbol);
+            if (leg.valid)
+                legs.push_back({leg.underlying, leg.is_call, g.symbol});
+        }
         if (syms.isEmpty())
             continue; // nothing to mark — don't force a stream up for an idle portfolio
 
@@ -544,6 +552,9 @@ void PaperMarkService::resync_public() {
         for (const auto& o : pt_get_orders(pid, QStringLiteral("pending")))
             if (!o.symbol.isEmpty())
                 stored << o.symbol;
+        for (const auto& g : pt_gtt_list(pid, QStringLiteral("active")))
+            if (!g.symbol.isEmpty())
+                stored << g.symbol;
         for (const auto& s : stored) {
             const QString y = yahoo_for(b, s);
             if (y.isEmpty())
@@ -647,8 +658,8 @@ void PaperMarkService::on_public_quote(const QString& yahoo, const services::Quo
             if (fx)
                 pt_set_symbol_fx(pid, stored, *fx);
             pending_[pid][stored] = dq.price;
-            if (fx)
-                pt_match_delayed_quote(pid, stored, dq);
+            if (fx && pt_match_delayed_quote(pid, stored, dq) > 0)
+                emit portfolio_changed(pid);
         }
     }
     if (!flush_armed_) {
@@ -710,6 +721,8 @@ void PaperMarkService::on_quote(const QString& account_id, const QString& portfo
     pd.timestamp = quote.timestamp;
     OrderMatcher::instance().check_orders(pos_sym, pd, portfolio_id);
     OrderMatcher::instance().check_sl_tp_triggers(portfolio_id, pos_sym, quote.ltp);
+    if (pt_check_gtt_triggers(portfolio_id, pos_sym, quote.ltp, /*printed_at_ms=*/0) > 0)
+        emit portfolio_changed(portfolio_id);
 }
 
 void PaperMarkService::flush_prices() {

@@ -220,10 +220,9 @@ OrderPlaceResponse UpstoxBroker::place_order(const BrokerCredentials& creds, con
 
     if (!resp.success || resp.json.value("status").toString() != "success") {
         const QString err = checked_error(resp, "place_order failed");
-        LOG_ERROR("Upstox", logf("Order placement failed", {{"venue", "upstox"},
-                                                            {"symbol", order.symbol},
-                                                            {"status", resp.status_code},
-                                                            {"error", err}}));
+        LOG_ERROR("Upstox",
+                  logf("Order placement failed",
+                       {{"venue", "upstox"}, {"symbol", order.symbol}, {"status", resp.status_code}, {"error", err}}));
         return {false, "", err};
     }
 
@@ -760,6 +759,62 @@ ApiResponse<OrderMargin> UpstoxBroker::get_order_margins(const BrokerCredentials
     if (m.total > 0.0 && notional > 0.0)
         m.leverage = notional / m.total;
     return {true, m, "", ts};
+}
+
+ApiResponse<QVector<OptionChainEntry>> UpstoxBroker::get_option_chain(const BrokerCredentials& creds,
+                                                                      const QString& underlying,
+                                                                      const QString& exchange, const QString& expiry,
+                                                                      int strike_count) {
+    QString key = underlying;
+    if (!key.contains('|')) {
+        const QString seg = exchange.isEmpty() ? QStringLiteral("NSE_INDEX") : exchange;
+        key = seg + "|" + underlying;
+    }
+    const QString url =
+        QString("https://api.upstox.com/v2/option/chain?instrument_key=%1&expiry_date=%2")
+            .arg(QString::fromUtf8(QUrl::toPercentEncoding(key)), QString::fromUtf8(QUrl::toPercentEncoding(expiry)));
+    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
+    if (!resp.success || resp.json.value("status").toString() != "success")
+        return {false, std::nullopt, checked_error(resp, "Upstox option chain request failed")};
+
+    auto parse_leg = [](const QJsonObject& leg, QString& sym, BrokerQuote& q) {
+        if (leg.isEmpty())
+            return;
+        sym = leg.value("instrument_key").toString();
+        const QJsonObject md = leg.value("market_data").toObject();
+        q.symbol = sym;
+        q.ltp = md.value("ltp").toDouble();
+        q.close = md.value("close_price").toDouble();
+        q.volume = md.value("volume").toDouble();
+        q.oi = static_cast<qint64>(md.value("oi").toDouble());
+        q.bid = md.value("bid_price").toDouble();
+        q.bid_size = md.value("bid_qty").toDouble();
+        q.ask = md.value("ask_price").toDouble();
+        q.ask_size = md.value("ask_qty").toDouble();
+    };
+
+    QMap<double, OptionChainEntry> by_strike;
+    for (const auto& v : resp.json.value("data").toArray()) {
+        const QJsonObject o = v.toObject();
+        const double strike = o.value("strike_price").toDouble();
+        if (strike <= 0)
+            continue;
+        auto& entry = by_strike[strike];
+        entry.strike_price = strike;
+        parse_leg(o.value("call_options").toObject(), entry.ce_symbol, entry.ce_quote);
+        parse_leg(o.value("put_options").toObject(), entry.pe_symbol, entry.pe_quote);
+    }
+
+    QVector<OptionChainEntry> out;
+    out.reserve(by_strike.size());
+    for (auto it = by_strike.cbegin(); it != by_strike.cend(); ++it)
+        out.append(it.value());
+
+    if (strike_count > 0 && out.size() > strike_count) {
+        const int start = qMax(0, (out.size() - strike_count) / 2);
+        out = out.mid(start, strike_count);
+    }
+    return {true, out, ""};
 }
 
 } // namespace fincept::trading

@@ -374,6 +374,17 @@ add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 # .github/workflows/build-cpp.yml. Original tracking item: AUDIT_2026-07-25.md §E.
 option(FINCEPT_BUILD_TESTS "Build the Fincept Terminal test suite" OFF)
 
+# ── Optional Apache Arrow / Parquet export ───────────────────────────────────
+# OFF by default so builds work without Arrow/Parquet installed. Turn on with
+# -DFINCEPT_ENABLE_PARQUET=ON to enable native Parquet export in HistoricalDataStore.
+option(FINCEPT_ENABLE_PARQUET "Enable Apache Arrow/Parquet export in HistoricalDataStore" OFF)
+set(FINCEPT_HAS_ARROW_PARQUET FALSE)
+if(FINCEPT_ENABLE_PARQUET)
+    find_package(Arrow REQUIRED)
+    find_package(Parquet REQUIRED)
+    set(FINCEPT_HAS_ARROW_PARQUET TRUE)
+endif()
+
 # ── Alpha Arena live-mode geofencing ─────────────────────────────────────────
 # Live mode is gated by best-effort locale detection in AlphaArenaScreen.
 # A handful of jurisdictions (US, NK, IR, …) are blocked. This flag exists
@@ -1097,6 +1108,8 @@ set(STORAGE_SOURCES
     src/storage/repositories/DerivBookRepository.cpp
     # Notes board: status / order / review rows, named boards, wall layout (v065 is Derivatives').
     src/storage/sqlite/migrations/v066_notes_board.cpp
+    src/storage/sqlite/migrations/v067_order_latency.cpp
+    src/storage/sqlite/migrations/v068_paper_gtt.cpp
     src/storage/repositories/NoteBoardRepository.cpp
     # Symbol system WP2: the local instrument index (repository, bundled seed, async service).
     src/storage/repositories/SymbolMasterRepository.cpp
@@ -3764,6 +3777,8 @@ set_source_files_properties(
 # joining a unity batch would re-batch every source after them.
 set_source_files_properties(
     src/storage/sqlite/migrations/v066_notes_board.cpp
+    src/storage/sqlite/migrations/v067_order_latency.cpp
+    src/storage/sqlite/migrations/v068_paper_gtt.cpp
     src/storage/repositories/NoteBoardRepository.cpp
     src/ui/widgets/ScreenCommandBar.cpp
     src/ui/widgets/ScreenStatusBar.cpp
@@ -4321,6 +4336,15 @@ target_link_libraries(FinceptTerminal PRIVATE
     OpenSSL::Crypto
     fincept_ed25519
 )
+
+if(FINCEPT_HAS_ARROW_PARQUET)
+    target_compile_definitions(FinceptTerminal PRIVATE FINCEPT_HAS_ARROW_PARQUET=1)
+    if(TARGET Parquet::parquet_shared AND TARGET Arrow::arrow_shared)
+        target_link_libraries(FinceptTerminal PRIVATE Parquet::parquet_shared Arrow::arrow_shared)
+    else()
+        target_link_libraries(FinceptTerminal PRIVATE Parquet::parquet_static Arrow::arrow_static)
+    endif()
+endif()
 if(WIN32)
     target_link_libraries(FinceptTerminal PRIVATE Qt6::ZlibPrivate)
 else()

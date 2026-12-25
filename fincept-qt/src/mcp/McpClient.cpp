@@ -2,6 +2,7 @@
 
 #include "mcp/McpClient.h"
 
+#include "core/debug/BlockingGuard.h"
 #include "core/logging/Logger.h"
 #include "python/PythonSetupManager.h"
 
@@ -117,6 +118,7 @@ Result<void> McpClient::start() {
         process_,
         [this, command, args, &started_ok]() {
             process_->start(command, args);
+            fincept::debug::assert_not_main_thread("McpClient::start waitForStarted");
             started_ok = process_->waitForStarted(60000); // 60s for first-time uv downloads
         },
         Qt::BlockingQueuedConnection);
@@ -180,6 +182,7 @@ void McpClient::stop() {
                 if (process_->state() != QProcess::NotRunning) {
                     if (was_running)
                         process_->terminate();
+                    fincept::debug::assert_not_main_thread("McpClient::stop waitForFinished");
                     if (!process_->waitForFinished(2000)) {
                         process_->kill();
                         process_->waitForFinished(1000);
@@ -371,11 +374,13 @@ Result<QJsonObject> McpClient::send_request(const QString& method, const QJsonOb
         return Result<QJsonObject>::err(pending.error.toStdString());
     }
     if (!pending.completed) {
-        LOG_WARN(TAG, logf("RPC timed out", {{"server", config_.name}, {"method", method}, {"id", id}, {"timeout_ms", timeout_ms}}));
+        LOG_WARN(TAG, logf("RPC timed out",
+                           {{"server", config_.name}, {"method", method}, {"id", id}, {"timeout_ms", timeout_ms}}));
         return Result<QJsonObject>::err("Timeout waiting for: " + method.toStdString());
     }
 
-    LOG_DEBUG(TAG, logf("RPC answered", {{"server", config_.name}, {"method", method}, {"elapsed_ms", timer.elapsed()}}));
+    LOG_DEBUG(TAG,
+              logf("RPC answered", {{"server", config_.name}, {"method", method}, {"elapsed_ms", timer.elapsed()}}));
     return Result<QJsonObject>::ok(pending.response);
 }
 
@@ -385,7 +390,8 @@ void McpClient::handle_line(const QByteArray& line) {
 
     QJsonDocument doc = QJsonDocument::fromJson(line);
     if (!doc.isObject()) {
-        LOG_DEBUG(TAG, logf("Non-JSON line from MCP server dropped", {{"server", config_.name}, {"bytes", line.size()}}));
+        LOG_DEBUG(TAG,
+                  logf("Non-JSON line from MCP server dropped", {{"server", config_.name}, {"bytes", line.size()}}));
         return;
     }
 
@@ -405,7 +411,8 @@ void McpClient::handle_line(const QByteArray& line) {
         else
             reply.insert("error", QJsonObject{{"code", -32601}, {"message", "Method not supported by this client"}});
         if (process_)
-            process_->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + "\n"); // the worker thread owns process_
+            process_->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) +
+                            "\n"); // the worker thread owns process_
         return;
     }
 

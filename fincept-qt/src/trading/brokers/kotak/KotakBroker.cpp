@@ -393,10 +393,9 @@ OrderPlaceResponse KotakBroker::place_order(const BrokerCredentials& creds, cons
 
     if (!resp.success || resp.json.value("stat").toString() != "Ok") {
         const QString err = checked_error(resp, "place_order failed");
-        LOG_ERROR(TAG, logf("Order placement failed", {{"venue", "kotak"},
-                                                       {"symbol", order.symbol},
-                                                       {"status", resp.status_code},
-                                                       {"error", err}}));
+        LOG_ERROR(TAG,
+                  logf("Order placement failed",
+                       {{"venue", "kotak"}, {"symbol", order.symbol}, {"status", resp.status_code}, {"error", err}}));
         return {false, "", err};
     }
 
@@ -850,6 +849,63 @@ ApiResponse<OrderMargin> KotakBroker::get_order_margins(const BrokerCredentials&
     if (m.total > 0.0 && notional > 0.0)
         m.leverage = notional / m.total;
     return {true, m, "", ts};
+}
+
+ApiResponse<MarketDepth> KotakBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
+                                                       const QString& exchange) {
+    int64_t ts = now_ts();
+    auto p = unpack(creds.access_token);
+    if (!p.valid)
+        return {false, std::nullopt, "[TOKEN_EXPIRED] Invalid session", ts};
+
+    QString exch = exchange.isEmpty() ? QStringLiteral("NSE") : exchange;
+    QString name = symbol;
+    if (symbol.contains(':')) {
+        exch = symbol.section(':', 0, 0);
+        name = symbol.section(':', 1);
+    }
+    QString psymbol = lookup_psymbol(name, exch, creds.broker_id);
+    if (psymbol.isEmpty())
+        psymbol = name;
+
+    const QString seg = kotak_exchange(exch);
+    const QString query = seg + "|" + psymbol;
+    const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(query, QByteArray("|,")));
+    const QString url = p.base_url + "/script-details/1.0/quotes/neosymbol/" + encoded + "/all";
+
+    QMap<QString, QString> hdrs{{"Authorization", creds.api_key}, {"Content-Type", "application/json"}};
+    auto resp = BrokerHttp::instance().get(url, hdrs);
+    if (!resp.success)
+        return {false, std::nullopt, checked_error(resp, "Kotak market depth request failed"), ts};
+
+    QJsonArray arr = QJsonDocument::fromJson(resp.raw_body.toUtf8()).array();
+    if (arr.isEmpty() && !resp.json.isEmpty())
+        arr.append(resp.json);
+    if (arr.isEmpty())
+        return {false, std::nullopt, "Kotak market depth returned empty response", ts};
+
+    const QJsonObject o = arr.first().toObject();
+    MarketDepth depth;
+    depth.symbol = name;
+    depth.exchange = exch;
+    depth.ltp = o.value("ltp").toVariant().toDouble();
+    depth.volume = o.value("last_volume").toVariant().toDouble();
+    depth.oi = o.value("oi").toVariant().toDouble();
+
+    const QJsonObject d = o.value("depth").toObject();
+    auto parse_side = [](const QJsonArray& side, QVector<DepthLevel>& out) {
+        for (const auto& v : side) {
+            const QJsonObject lv = v.toObject();
+            const double px = lv.value("price").toVariant().toDouble();
+            const int qty = lv.value("quantity").toVariant().toInt();
+            const int ord = lv.value("orders").toVariant().toInt();
+            if (px > 0 || qty > 0)
+                out.append(DepthLevel{px, qty, ord});
+        }
+    };
+    parse_side(d.value("buy").toArray(), depth.bids);
+    parse_side(d.value("sell").toArray(), depth.asks);
+    return {true, depth, "", ts};
 }
 
 } // namespace fincept::trading

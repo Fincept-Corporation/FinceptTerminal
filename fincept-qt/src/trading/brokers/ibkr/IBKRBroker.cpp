@@ -767,4 +767,55 @@ ApiResponse<QVector<BrokerCandle>> IBKRBroker::get_history(const BrokerCredentia
     return {true, candles, "", ts};
 }
 
+ApiResponse<MarketDepth> IBKRBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
+                                                      const QString& exchange) {
+    int64_t ts = now_ts();
+    QString conid = symbol;
+    QString sym_name = symbol;
+    if (symbol.contains(':')) {
+        const QStringList parts = symbol.split(':');
+        if (parts.size() >= 3) {
+            sym_name = parts[1];
+            conid = parts[2];
+        } else if (parts.size() == 2) {
+            sym_name = parts[0];
+            conid = parts[1];
+        }
+    }
+
+    const QString url =
+        gateway_url(creds) + "/v1/api/iserver/marketdata/snapshot?conids=" + conid + "&fields=31,84,85,86,88,87";
+    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
+    if (!resp.success)
+        return {false, std::nullopt, checked_error(resp, "IBKR market depth request failed"), ts};
+
+    const QJsonArray arr = QJsonDocument::fromJson(resp.raw_body.toUtf8()).array();
+    if (arr.isEmpty())
+        return {false, std::nullopt, "IBKR market depth returned empty snapshot", ts};
+
+    const QJsonObject o = arr.first().toObject();
+    auto parse_num = [&](const char* field) -> double {
+        QString s = o.value(QLatin1String(field)).toVariant().toString().trimmed();
+        if (s.startsWith('C') || s.startsWith('H'))
+            s = s.mid(1);
+        return s.toDouble();
+    };
+
+    MarketDepth depth;
+    depth.symbol = sym_name;
+    depth.exchange = exchange;
+    depth.ltp = parse_num("31");
+    depth.volume = parse_num("87");
+
+    const double bid = parse_num("84");
+    const int bid_sz = static_cast<int>(parse_num("88"));
+    const double ask = parse_num("86");
+    const int ask_sz = static_cast<int>(parse_num("85"));
+    if (bid > 0)
+        depth.bids.append(DepthLevel{bid, bid_sz, 1});
+    if (ask > 0)
+        depth.asks.append(DepthLevel{ask, ask_sz, 1});
+    return {true, depth, "", ts};
+}
+
 } // namespace fincept::trading

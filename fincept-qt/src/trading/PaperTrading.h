@@ -235,4 +235,23 @@ int pt_settle_delayed_sessions(const QString& portfolio_id,
 // `new_price` is its trigger.
 PtOrder pt_modify_order(const QString& order_id, double new_quantity, double new_price, double new_stop_price = 0.0);
 
+// --- Paper GTT (Good-Till-Triggered) orders (v068) ---
+// Persists Single (1 leg) and OCO (2 legs) triggers in pt_gtt_orders without
+// reserving margin up front; margin is checked when a trigger fires. Market
+// legs fill immediately at the trigger price; Limit legs enter OrderMatcher.
+// Trigger direction uses last_price when > 0 (trigger >= last_price fires on
+// upward touch, < last_price on downward touch); for OCO without last_price,
+// upper fires >= and lower fires <=; for Single without last_price, Sell fires
+// <= and Buy fires >=. A triggered GTT never re-fires even if the order fails
+// margin checks (the rejection is persisted/audited on the order).
+GttPlaceResponse pt_gtt_place(const QString& portfolio_id, const GttOrder& order);
+std::optional<GttOrder> pt_gtt_get(const QString& portfolio_id, const QString& gtt_id);
+QVector<GttOrder> pt_gtt_list(const QString& portfolio_id, const QString& status = {});
+GttOrder pt_gtt_modify(const QString& portfolio_id, const QString& gtt_id, const GttOrder& updated);
+void pt_gtt_cancel(const QString& portfolio_id, const QString& gtt_id);
+// Evaluate active GTTs for `(portfolio_id, symbol)` against `price`.
+// When `printed_at_ms > 0`, ignores quotes printed before the GTT's updated_at
+// (or created_at). Returns the number of GTTs triggered.
+int pt_check_gtt_triggers(const QString& portfolio_id, const QString& symbol, double price, qint64 printed_at_ms = 0);
+
 } // namespace fincept::trading

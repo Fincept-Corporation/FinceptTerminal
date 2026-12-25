@@ -66,6 +66,9 @@ class UpstoxBroker : public IBroker {
 
     ApiResponse<MarketDepth> get_market_depth(const BrokerCredentials& creds, const QString& symbol,
                                               const QString& exchange) override;
+    ApiResponse<QVector<OptionChainEntry>> get_option_chain(const BrokerCredentials& creds, const QString& underlying,
+                                                            const QString& exchange, const QString& expiry,
+                                                            int strike_count = 0) override;
 
     // --- Margin Calculator --- POST /v2/charges/margin (native)
     ApiResponse<OrderMargin> get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) override;

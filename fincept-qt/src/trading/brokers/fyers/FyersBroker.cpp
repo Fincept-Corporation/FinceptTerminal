@@ -504,8 +504,8 @@ ApiResponse<QVector<BrokerQuote>> FyersBroker::get_quotes(const BrokerCredential
                 auto v = item.value("v").toObject();
                 // Per symbol and poll: one line per symbol every 5 minutes.
                 LOG_WARN_RL("FyersBroker", item.value("n").toString(), 300000,
-                            logf("Quote unavailable for symbol", {{"symbol", item.value("n").toString()},
-                                                                  {"error", v.value("errmsg").toString()}}));
+                            logf("Quote unavailable for symbol",
+                                 {{"symbol", item.value("n").toString()}, {"error", v.value("errmsg").toString()}}));
                 continue;
             }
             auto v = item.value("v").toObject();
@@ -1126,6 +1126,65 @@ ApiResponse<OrderMargin> FyersBroker::get_order_margins(const BrokerCredentials&
     if (m.total > 0.0 && notional > 0.0)
         m.leverage = notional / m.total;
     return {true, m, "", ts};
+}
+
+ApiResponse<QVector<OptionChainEntry>> FyersBroker::get_option_chain(const BrokerCredentials& creds,
+                                                                     const QString& underlying, const QString& exchange,
+                                                                     const QString& expiry, int strike_count) {
+    QString sym = underlying;
+    if (!sym.contains(':')) {
+        const QString ex = exchange.isEmpty() ? QStringLiteral("NSE") : exchange;
+        sym = ex + ":" + underlying + "-INDEX";
+    }
+    const int count = strike_count > 0 ? strike_count : 10;
+    QString url = QString("https://api-t1.fyers.in/data/options-chain-v3?symbol=%1&strikecount=%2")
+                      .arg(QString::fromUtf8(QUrl::toPercentEncoding(sym)))
+                      .arg(count);
+    if (!expiry.isEmpty())
+        url += "&timestamp=" + QString::fromUtf8(QUrl::toPercentEncoding(expiry));
+
+    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
+    if (!resp.success || resp.json.value("s").toString() != "ok")
+        return {false, std::nullopt,
+                resp.error.isEmpty() ? resp.json.value("message").toString("Fyers option chain request failed")
+                                     : resp.error};
+
+    const QJsonArray chain = resp.json.value("data").toObject().value("optionsChain").toArray();
+    QMap<double, OptionChainEntry> by_strike;
+    for (const auto& v : chain) {
+        const QJsonObject o = v.toObject();
+        const double strike = o.value("strike_price").toDouble();
+        const QString opt_type = o.value("option_type").toString().toUpper();
+        if (strike <= 0 || (opt_type != "CE" && opt_type != "PE"))
+            continue;
+        auto& entry = by_strike[strike];
+        entry.strike_price = strike;
+
+        BrokerQuote q;
+        q.symbol = o.value("symbol").toString();
+        q.ltp = o.value("ltp").toDouble();
+        q.volume = o.value("volume").toDouble();
+        q.oi = static_cast<qint64>(o.value("oi").toDouble());
+        q.oi_change_pct = o.value("oichp").toDouble();
+        q.bid = o.value("bid").toDouble();
+        q.ask = o.value("ask").toDouble();
+        q.change = o.value("ltpch").toDouble();
+        q.change_pct = o.value("ltpchp").toDouble();
+
+        if (opt_type == "CE") {
+            entry.ce_symbol = q.symbol;
+            entry.ce_quote = q;
+        } else {
+            entry.pe_symbol = q.symbol;
+            entry.pe_quote = q;
+        }
+    }
+
+    QVector<OptionChainEntry> out;
+    out.reserve(by_strike.size());
+    for (auto it = by_strike.cbegin(); it != by_strike.cend(); ++it)
+        out.append(it.value());
+    return {true, out, ""};
 }
 
 } // namespace fincept::trading

@@ -2,6 +2,7 @@
 
 #include "services/data_sources/ConnectionDrivers.h"
 
+#include "core/debug/BlockingGuard.h"
 #include "services/connectors/ConnectorCatalog.h"
 #include "services/connectors/ConnectorCredentialBridge.h"
 #include "services/connectors/ConnectorService.h"
@@ -54,8 +55,8 @@ namespace fincept::services::datasources {
 
 namespace {
 
-constexpr qint64 kCdMaxBodyBytes = 64LL * 1024 * 1024;   ///< largest HTTP answer read into memory
-constexpr qint64 kCdMaxFileBytes = 256LL * 1024 * 1024;  ///< larger files are sampled from the start
+constexpr qint64 kCdMaxBodyBytes = 64LL * 1024 * 1024;           ///< largest HTTP answer read into memory
+constexpr qint64 kCdMaxFileBytes = 256LL * 1024 * 1024;          ///< larger files are sampled from the start
 constexpr const char* kCdLocalFileConnector = "data_local_file"; ///< scripts/local_file_data.py
 
 QString cd_tr(const char* text) {
@@ -86,8 +87,9 @@ QStringList cd_secrets_of(const QJsonObject& cfg) {
     QStringList out;
     for (auto it = cfg.constBegin(); it != cfg.constEnd(); ++it) {
         const QString k = it.key().toLower();
-        if ((k.contains(QLatin1String("password")) || k.contains(QLatin1String("secret")) || k.contains(QLatin1String("token")) ||
-             k.contains(QLatin1String("key")) || k == QLatin1String("credentials")) &&
+        if ((k.contains(QLatin1String("password")) || k.contains(QLatin1String("secret")) ||
+             k.contains(QLatin1String("token")) || k.contains(QLatin1String("key")) ||
+             k == QLatin1String("credentials")) &&
             it->isString() && it->toString().size() >= 4 && !k.endsWith(QLatin1String("keyname")) &&
             !k.endsWith(QLatin1String("keyin")))
             out << it->toString();
@@ -136,7 +138,8 @@ QJsonValue cd_variant_cell(const QVariant& v) {
             return v.toTime().toString(Qt::ISODate);
         case QMetaType::QByteArray: {
             const QByteArray b = v.toByteArray();
-            return b.size() > 256 ? QJsonValue(QStringLiteral("<%1 bytes>").arg(b.size())) : QJsonValue(QString::fromUtf8(b));
+            return b.size() > 256 ? QJsonValue(QStringLiteral("<%1 bytes>").arg(b.size()))
+                                  : QJsonValue(QString::fromUtf8(b));
         }
         default:
             return v.toString();
@@ -192,10 +195,13 @@ struct CdHttpAnswer {
 SourceError cd_network_error(QNetworkReply::NetworkError e, const QString& what, const QString& detail) {
     switch (e) {
         case QNetworkReply::ConnectionRefusedError:
-            return SourceError::make(ErrorCode::UpstreamDown, cd_tr("%1 refused the connection (nothing is listening on that "
-                                                                    "host and port)").arg(what));
+            return SourceError::make(ErrorCode::UpstreamDown,
+                                     cd_tr("%1 refused the connection (nothing is listening on that "
+                                           "host and port)")
+                                         .arg(what));
         case QNetworkReply::HostNotFoundError:
-            return SourceError::make(ErrorCode::UpstreamDown, cd_tr("The host name of %1 could not be resolved").arg(what));
+            return SourceError::make(ErrorCode::UpstreamDown,
+                                     cd_tr("The host name of %1 could not be resolved").arg(what));
         case QNetworkReply::TimeoutError:
         case QNetworkReply::OperationCanceledError:
             return SourceError::make(ErrorCode::UpstreamDown, cd_tr("%1 did not answer in time").arg(what));
@@ -279,8 +285,9 @@ CdHttpAnswer cd_http(QNetworkAccessManager& nam, HttpCall call, int timeout_ms, 
                     call.sign_params.value("secret_key").toString(), call.sign_params.value("region").toString(),
                     call.sign_params.value("service").toString(), QDateTime::currentDateTimeUtc());
     } else if (call.sign == QLatin1String("azure_shared_key")) {
-        sign_azure_shared_key(call.method, call.url, call.headers, call.body, call.sign_params.value("account").toString(),
-                              call.sign_params.value("key").toString(), QDateTime::currentDateTimeUtc());
+        sign_azure_shared_key(call.method, call.url, call.headers, call.body,
+                              call.sign_params.value("account").toString(), call.sign_params.value("key").toString(),
+                              QDateTime::currentDateTimeUtc());
     }
 
     QNetworkRequest req(call.url);
@@ -291,8 +298,8 @@ CdHttpAnswer cd_http(QNetworkAccessManager& nam, HttpCall call, int timeout_ms, 
     for (const auto& h : std::as_const(call.headers))
         req.setRawHeader(h.first, h.second);
 
-    QNetworkReply* reply = call.method == "GET" && call.body.isEmpty() ? nam.get(req)
-                                                                       : nam.sendCustomRequest(req, call.method, call.body);
+    QNetworkReply* reply =
+        call.method == "GET" && call.body.isEmpty() ? nam.get(req) : nam.sendCustomRequest(req, call.method, call.body);
     QEventLoop loop;
     QTimer poll;
     poll.setInterval(100);
@@ -347,9 +354,10 @@ CdHttpAnswer cd_http(QNetworkAccessManager& nam, HttpCall call, int timeout_ms, 
         return a;
     }
     if (too_large) {
-        a.error = SourceError::make(ErrorCode::BadArgs, cd_tr("The answer is larger than %1 MB — narrow the request (a path, "
-                                                              "a filter or a smaller limit)")
-                                                            .arg(kCdMaxBodyBytes / (1024 * 1024)));
+        a.error =
+            SourceError::make(ErrorCode::BadArgs, cd_tr("The answer is larger than %1 MB — narrow the request (a path, "
+                                                        "a filter or a smaller limit)")
+                                                      .arg(kCdMaxBodyBytes / (1024 * 1024)));
         return a;
     }
     if (stream_done && a.status >= 200 && a.status < 300) {
@@ -366,8 +374,8 @@ CdHttpAnswer cd_http(QNetworkAccessManager& nam, HttpCall call, int timeout_ms, 
 
 #ifdef FINCEPT_HAS_QXLSX
 /// Rows of one sheet (or the first) of an .xlsx workbook; `sheet_names` receives every sheet.
-bool cd_read_xlsx(QIODevice* dev, const QString& sheet, bool has_header, int limit, DataTable* out, QStringList* sheet_names,
-                  bool* truncated, QString* why) {
+bool cd_read_xlsx(QIODevice* dev, const QString& sheet, bool has_header, int limit, DataTable* out,
+                  QStringList* sheet_names, bool* truncated, QString* why) {
     QXlsx::Document xlsx(dev);
     if (!xlsx.load()) {
         *why = cd_tr("The file is not a readable .xlsx workbook");
@@ -407,7 +415,8 @@ bool cd_read_xlsx(QIODevice* dev, const QString& sheet, bool has_header, int lim
             const QVariant dt = cell->dateTime();
             if (dt.metaType().id() == QMetaType::QDateTime) {
                 const QDateTime d = dt.toDateTime();
-                return d.time() == QTime(0, 0) ? QJsonValue(d.date().toString(Qt::ISODate)) : QJsonValue(d.toString(Qt::ISODate));
+                return d.time() == QTime(0, 0) ? QJsonValue(d.date().toString(Qt::ISODate))
+                                               : QJsonValue(d.toString(Qt::ISODate));
             }
             return cd_variant_cell(dt);
         }
@@ -454,8 +463,8 @@ bool cd_read_xlsx(QIODevice* dev, const QString& sheet, bool has_header, int lim
 #endif
 
 /// Bytes of a file (CSV, JSON, XML, XLSX) — local or fetched from an object store — into a table.
-SourceReply cd_table_from_bytes(const QByteArray& bytes, const QString& name, const ParseOptions& opts, const QString& sheet,
-                                bool has_header, int limit) {
+SourceReply cd_table_from_bytes(const QByteArray& bytes, const QString& name, const ParseOptions& opts,
+                                const QString& sheet, bool has_header, int limit) {
     const QString lower = name.toLower();
     if (lower.endsWith(QLatin1String(".xlsx")) || lower.endsWith(QLatin1String(".xlsm"))) {
 #ifdef FINCEPT_HAS_QXLSX
@@ -477,11 +486,13 @@ SourceReply cd_table_from_bytes(const QByteArray& bytes, const QString& name, co
 #endif
     }
     if (lower.endsWith(QLatin1String(".xls")))
-        return cd_fail(ErrorCode::NotSupported, cd_tr("Legacy .xls workbooks are not supported; save it as .xlsx or CSV."));
+        return cd_fail(ErrorCode::NotSupported,
+                       cd_tr("Legacy .xls workbooks are not supported; save it as .xlsx or CSV."));
     for (const char* ext : {".parquet", ".feather", ".arrow", ".orc", ".avro"})
         if (lower.endsWith(QLatin1String(ext)))
-            return cd_fail(ErrorCode::NotSupported, cd_tr("This build has no Parquet / Arrow / ORC / Avro reader; convert the "
-                                                          "file to CSV."));
+            return cd_fail(ErrorCode::NotSupported,
+                           cd_tr("This build has no Parquet / Arrow / ORC / Avro reader; convert the "
+                                 "file to CSV."));
     ParseOptions o = opts;
     if (o.file_name.isEmpty())
         o.file_name = name;
@@ -489,7 +500,8 @@ SourceReply cd_table_from_bytes(const QByteArray& bytes, const QString& name, co
     const ParseOutcome po = parse_table(bytes, o);
     if (!po.ok)
         return cd_fail(po.error);
-    SourceReply r = cd_ok(po.table, cd_tr("%1 row(s) · %2 column(s)").arg(po.table.row_count()).arg(po.table.column_count()));
+    SourceReply r =
+        cd_ok(po.table, cd_tr("%1 row(s) · %2 column(s)").arg(po.table.row_count()).arg(po.table.column_count()));
     r.data.truncated = po.truncated;
     if (!po.note.isEmpty())
         r.notes << po.note;
@@ -578,7 +590,8 @@ SourceReply cd_run_websocket(const SourceRequest& req, const CancelToken& cancel
         return cd_fail(ErrorCode::BadArgs, cd_tr("A WebSocket URL starts with ws:// or wss://"), QStringLiteral("url"));
     const int max_msgs = req.op == SourceOp::Test ? 1 : std::min(req.limit, cd_int(req.config, "maxMessages", 50));
     const int window_ms = (req.op == SourceOp::Test ? 4 : cd_int(req.config, "sampleSeconds", 5)) * 1000;
-    QString subscribe = req.query.trimmed().isEmpty() ? req.config.value("subscribe").toString().trimmed() : req.query.trimmed();
+    QString subscribe =
+        req.query.trimmed().isEmpty() ? req.config.value("subscribe").toString().trimmed() : req.query.trimmed();
     QStringList secrets = cd_secrets_of(req.config);
 
     QWebSocket ws;
@@ -674,8 +687,10 @@ SourceReply cd_run_websocket(const SourceRequest& req, const CancelToken& cancel
                        cd_tr("Connected, but no message arrived in %1 s. Many feeds need a subscribe message first.")
                            .arg(window_ms / 1000));
     }
-    r = cd_ok(table_from_json_array(rows),
-              cd_tr("connected in %1 ms · %2 message(s) in %3 s").arg(connected_ms).arg(rows.size()).arg(sampled / 1000.0, 0, 'f', 1));
+    r = cd_ok(table_from_json_array(rows), cd_tr("connected in %1 ms · %2 message(s) in %3 s")
+                                               .arg(connected_ms)
+                                               .arg(rows.size())
+                                               .arg(sampled / 1000.0, 0, 'f', 1));
     r.latency_ms = connected_ms;
     return r;
 #else
@@ -715,7 +730,8 @@ SourceReply cd_run_file(const TypeSupport& sup, const SourceRequest& req, const 
         return cd_fail(ErrorCode::BadArgs, cd_tr("Not a file: %1").arg(path), QStringLiteral("filepath"));
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) // never anything but read-only
-        return cd_fail(ErrorCode::AuthFailed, cd_tr("The file cannot be read: %1").arg(f.errorString()), QStringLiteral("filepath"));
+        return cd_fail(ErrorCode::AuthFailed, cd_tr("The file cannot be read: %1").arg(f.errorString()),
+                       QStringLiteral("filepath"));
     if (cd_cancelled(cancel))
         return cd_fail(SourceError::cancel());
     QElapsedTimer clock;
@@ -734,7 +750,8 @@ SourceReply cd_run_file(const TypeSupport& sup, const SourceRequest& req, const 
             o.delimiter = QLatin1Char('\t');
         else if (d.size() == 1)
             o.delimiter = d.at(0);
-        o.has_header = req.config.contains(QStringLiteral("hasHeader")) ? req.config.value("hasHeader").toBool(true) : true;
+        o.has_header =
+            req.config.contains(QStringLiteral("hasHeader")) ? req.config.value("hasHeader").toBool(true) : true;
     } else if (sup.profile == QLatin1String("json")) {
         o.format = name.endsWith(QLatin1String("l"), Qt::CaseInsensitive) || name.endsWith(QLatin1String(".ndjson"))
                        ? TextFormat::NdJson
@@ -744,11 +761,13 @@ SourceReply cd_run_file(const TypeSupport& sup, const SourceRequest& req, const 
         o.format = TextFormat::Xml;
         o.rows_path = cd_str(req.config, "xpath");
     } else if (sup.profile == QLatin1String("excel")) {
-        if (!name.endsWith(QLatin1String(".xlsx"), Qt::CaseInsensitive) && !name.endsWith(QLatin1String(".xlsm"), Qt::CaseInsensitive) &&
+        if (!name.endsWith(QLatin1String(".xlsx"), Qt::CaseInsensitive) &&
+            !name.endsWith(QLatin1String(".xlsm"), Qt::CaseInsensitive) &&
             !name.endsWith(QLatin1String(".xls"), Qt::CaseInsensitive))
             name += QStringLiteral(".xlsx");
     }
-    const bool header = req.config.contains(QStringLiteral("hasHeader")) ? req.config.value("hasHeader").toBool(true) : true;
+    const bool header =
+        req.config.contains(QStringLiteral("hasHeader")) ? req.config.value("hasHeader").toBool(true) : true;
     const QString sheet = req.entity.isEmpty() ? cd_str(req.config, "sheet") : req.entity;
     SourceReply r = cd_table_from_bytes(bytes, name, o, sheet, header, limit);
     if (!r.ok)
@@ -788,7 +807,8 @@ bool cd_driver_loads(const QString& driver) {
         const QString name = QStringLiteral("ds_probe_") + driver;
         {
             QSqlDatabase db = QSqlDatabase::addDatabase(driver, name);
-            ok = db.isValid() && db.driver() && !db.lastError().text().contains(QLatin1String("not loaded"), Qt::CaseInsensitive);
+            ok = db.isValid() && db.driver() &&
+                 !db.lastError().text().contains(QLatin1String("not loaded"), Qt::CaseInsensitive);
         }
         QSqlDatabase::removeDatabase(name);
     }
@@ -801,7 +821,8 @@ QStringList cd_odbc_drivers(const QString& flavour) {
         return {QStringLiteral("ODBC Driver 18 for SQL Server"), QStringLiteral("ODBC Driver 17 for SQL Server"),
                 QStringLiteral("SQL Server")};
     if (flavour == QLatin1String("postgres"))
-        return {QStringLiteral("PostgreSQL Unicode(x64)"), QStringLiteral("PostgreSQL Unicode"), QStringLiteral("PostgreSQL ANSI")};
+        return {QStringLiteral("PostgreSQL Unicode(x64)"), QStringLiteral("PostgreSQL Unicode"),
+                QStringLiteral("PostgreSQL ANSI")};
     if (flavour == QLatin1String("mysql"))
         return {QStringLiteral("MySQL ODBC 9.0 Unicode Driver"), QStringLiteral("MySQL ODBC 8.0 Unicode Driver"),
                 QStringLiteral("MariaDB ODBC 3.2 Driver"), QStringLiteral("MariaDB ODBC 3.1 Driver")};
@@ -817,18 +838,22 @@ QStringList cd_odbc_drivers(const QString& flavour) {
 
 QString cd_install_step(const QString& flavour) {
     if (flavour == QLatin1String("postgres"))
-        return cd_tr("Install the PostgreSQL client library (libpq: the PostgreSQL installer's \"Command Line Tools\", or "
-                     "\"apt install libpq5\" / \"brew install libpq\") so the bundled Qt PostgreSQL driver can load — or, on "
-                     "Windows, install the psqlODBC driver.");
+        return cd_tr(
+            "Install the PostgreSQL client library (libpq: the PostgreSQL installer's \"Command Line Tools\", or "
+            "\"apt install libpq5\" / \"brew install libpq\") so the bundled Qt PostgreSQL driver can load — or, on "
+            "Windows, install the psqlODBC driver.");
     if (flavour == QLatin1String("mysql"))
-        return cd_tr("On Windows install \"MySQL Connector/ODBC\" (or \"MariaDB Connector/ODBC\"); other platforms have no "
-                     "MySQL driver in this build — export to CSV instead.");
+        return cd_tr(
+            "On Windows install \"MySQL Connector/ODBC\" (or \"MariaDB Connector/ODBC\"); other platforms have no "
+            "MySQL driver in this build — export to CSV instead.");
     if (flavour == QLatin1String("mssql"))
-        return cd_tr("On Windows install \"ODBC Driver 18 for SQL Server\" from Microsoft (the built-in \"SQL Server\" driver "
-                     "also works); this build has no SQL Server driver on Linux / macOS.");
+        return cd_tr(
+            "On Windows install \"ODBC Driver 18 for SQL Server\" from Microsoft (the built-in \"SQL Server\" driver "
+            "also works); this build has no SQL Server driver on Linux / macOS.");
     if (flavour == QLatin1String("oracle"))
-        return cd_tr("Install Oracle Instant Client with its ODBC package on Windows; other platforms have no Oracle driver in "
-                     "this build.");
+        return cd_tr(
+            "Install Oracle Instant Client with its ODBC package on Windows; other platforms have no Oracle driver in "
+            "this build.");
     if (flavour == QLatin1String("snowflake"))
         return cd_tr("Install the Snowflake ODBC driver (SnowflakeDSIIDriver) on Windows.");
     if (flavour == QLatin1String("vertica"))
@@ -900,16 +925,18 @@ SourceReply cd_run_sql(const TypeSupport& sup, const SourceRequest& req, const C
                 db = QSqlDatabase();
                 QSqlDatabase::removeDatabase(name);
                 return cd_fail(ErrorCode::BadArgs,
-                               path.isEmpty() ? cd_tr("Choose the database file") : cd_tr("File not found: %1").arg(path),
+                               path.isEmpty() ? cd_tr("Choose the database file")
+                                              : cd_tr("File not found: %1").arg(path),
                                QStringLiteral("filepath"));
             }
             db.setDatabaseName(path);
             db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=3000"));
         } else {
-            const QString host = cd_str(cfg, "host").isEmpty() ? cd_str(cfg, "server").isEmpty() ? cd_str(cfg, "account")
-                                                                                                    : cd_str(cfg, "server")
-                                                               : cd_str(cfg, "host");
-            const QString database = cd_str(cfg, "database").isEmpty() ? cd_str(cfg, "serviceName") : cd_str(cfg, "database");
+            const QString host = cd_str(cfg, "host").isEmpty()
+                                     ? cd_str(cfg, "server").isEmpty() ? cd_str(cfg, "account") : cd_str(cfg, "server")
+                                     : cd_str(cfg, "host");
+            const QString database =
+                cd_str(cfg, "database").isEmpty() ? cd_str(cfg, "serviceName") : cd_str(cfg, "database");
             const int port = cd_int(cfg, "port", 0);
             const QString user = cd_str(cfg, "username");
             const QString pass = cfg.value(QStringLiteral("password")).toString();
@@ -922,13 +949,16 @@ SourceReply cd_run_sql(const TypeSupport& sup, const SourceRequest& req, const C
                 // DSN-less connection string for the ODBC driver sql_driver_for() found.
                 QString server = host;
                 if (port > 0)
-                    server += (flavour == QLatin1String("mssql") ? QStringLiteral(",") : QStringLiteral(":")) + QString::number(port);
+                    server += (flavour == QLatin1String("mssql") ? QStringLiteral(",") : QStringLiteral(":")) +
+                              QString::number(port);
                 QString cs = QStringLiteral("DRIVER={%1};").arg(why); // `why` carries the ODBC driver name on success
                 if (flavour == QLatin1String("mssql"))
-                    cs += QStringLiteral("SERVER=%1;DATABASE=%2;Encrypt=yes;TrustServerCertificate=yes;").arg(server, database);
+                    cs += QStringLiteral("SERVER=%1;DATABASE=%2;Encrypt=yes;TrustServerCertificate=yes;")
+                              .arg(server, database);
                 else if (flavour == QLatin1String("snowflake"))
-                    cs += QStringLiteral("SERVER=%1.snowflakecomputing.com;DATABASE=%2;WAREHOUSE=%3;SCHEMA=%4;ROLE=%5;")
-                              .arg(host, database, cd_str(cfg, "warehouse"), cd_str(cfg, "schema"), cd_str(cfg, "role"));
+                    cs +=
+                        QStringLiteral("SERVER=%1.snowflakecomputing.com;DATABASE=%2;WAREHOUSE=%3;SCHEMA=%4;ROLE=%5;")
+                            .arg(host, database, cd_str(cfg, "warehouse"), cd_str(cfg, "schema"), cd_str(cfg, "role"));
                 else
                     cs += QStringLiteral("SERVER=%1;PORT=%2;DATABASE=%3;").arg(host).arg(port).arg(database);
                 db.setDatabaseName(cs);
@@ -939,8 +969,9 @@ SourceReply cd_run_sql(const TypeSupport& sup, const SourceRequest& req, const C
                 if (port > 0)
                     db.setPort(port);
                 if (driver == QLatin1String("QPSQL"))
-                    db.setConnectOptions(QStringLiteral("connect_timeout=10") +
-                                         (req.config.value("ssl").toBool() ? QStringLiteral(";requiressl=1") : QString()));
+                    db.setConnectOptions(QStringLiteral("connect_timeout=10") + (req.config.value("ssl").toBool()
+                                                                                     ? QStringLiteral(";requiressl=1")
+                                                                                     : QString()));
                 else if (driver == QLatin1String("QMYSQL"))
                     db.setConnectOptions(QStringLiteral("MYSQL_OPT_CONNECT_TIMEOUT=10;MYSQL_OPT_READ_TIMEOUT=60"));
             }
@@ -1083,13 +1114,13 @@ SourceReply cd_wait_connector(const QString& connector, const QString& command, 
     conn::ConnectorService::RunOptions opts;
     opts.force = force;
     opts.timeout_ms = std::max(30000, timeout_ms);
-    const QString rid =
-        conn::ConnectorService::instance().run_with(connector, command, args, opts, [promise](const conn::ConnectorResult& r) {
-            try {
-                promise->set_value(r);
-            } catch (...) {
-            }
-        });
+    const QString rid = conn::ConnectorService::instance().run_with(connector, command, args, opts,
+                                                                    [promise](const conn::ConnectorResult& r) {
+                                                                        try {
+                                                                            promise->set_value(r);
+                                                                        } catch (...) {
+                                                                        }
+                                                                    });
     QElapsedTimer clock;
     clock.start();
     while (future.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
@@ -1124,10 +1155,12 @@ SourceReply cd_run_catalogue(const TypeSupport& sup, const SourceRequest& req, c
     namespace conn = fincept::services::connectors;
     auto& catalog = conn::ConnectorCatalog::instance();
     if (!catalog.ensure_loaded())
-        return cd_fail(ErrorCode::NotSupported, cd_tr("The connector catalogue is unavailable: %1").arg(catalog.load_error()));
+        return cd_fail(ErrorCode::NotSupported,
+                       cd_tr("The connector catalogue is unavailable: %1").arg(catalog.load_error()));
     const conn::ConnectorInfo* info = catalog.find(sup.profile);
     if (!info)
-        return cd_fail(ErrorCode::NotSupported, cd_tr("The %1 connector is missing from the catalogue").arg(sup.profile));
+        return cd_fail(ErrorCode::NotSupported,
+                       cd_tr("The %1 connector is missing from the catalogue").arg(sup.profile));
 
     if (req.op == SourceOp::List) {
         DataTable t;
@@ -1186,11 +1219,12 @@ SourceReply cd_run_local_file(const SourceRequest& req, const CancelToken& cance
     if (path.isEmpty())
         return cd_fail(ErrorCode::BadArgs, cd_tr("Choose the file"), QStringLiteral("filepath"));
     auto& catalog = conn::ConnectorCatalog::instance();
-    const conn::ConnectorInfo* info = catalog.ensure_loaded() ? catalog.find(QLatin1String(kCdLocalFileConnector)) : nullptr;
+    const conn::ConnectorInfo* info =
+        catalog.ensure_loaded() ? catalog.find(QLatin1String(kCdLocalFileConnector)) : nullptr;
     if (!info)
         return cd_fail(ErrorCode::NotSupported,
                        cd_tr("The local file connector (local_file_data.py) is not in this build's catalogue."));
-    const QString command = req.op == SourceOp::Test ? QStringLiteral("schema")
+    const QString command = req.op == SourceOp::Test   ? QStringLiteral("schema")
                             : req.op == SourceOp::List ? QStringLiteral("sheets")
                                                        : QStringLiteral("read");
     const QString sheet = req.entity.isEmpty() ? cd_str(req.config, "sheet") : req.entity;
@@ -1246,6 +1280,7 @@ class CdResp {
         for (const QByteArray& a : argv)
             out += "$" + QByteArray::number(a.size()) + "\r\n" + a + "\r\n";
         s_.write(out);
+        fincept::debug::assert_not_main_thread("CdResp::call waitForBytesWritten");
         if (!s_.waitForBytesWritten(timeout_)) {
             *ok = false;
             return QJsonValue();
@@ -1256,6 +1291,7 @@ class CdResp {
   private:
     bool fill(int need) {
         while (buf_.size() < need) {
+            fincept::debug::assert_not_main_thread("CdResp waitForReadyRead");
             if (cd_cancelled(cancel_) || !s_.waitForReadyRead(timeout_))
                 return false;
             buf_ += s_.readAll();
@@ -1270,6 +1306,7 @@ class CdResp {
                 buf_.remove(0, nl + 2);
                 return true;
             }
+            fincept::debug::assert_not_main_thread("CdResp waitForReadyRead");
             if (cd_cancelled(cancel_) || !s_.waitForReadyRead(timeout_))
                 return false;
             buf_ += s_.readAll();
@@ -1335,8 +1372,10 @@ SourceReply cd_run_redis(const SourceRequest& req, const CancelToken& cancel) {
     QElapsedTimer clock;
     clock.start();
     sock.connectToHost(host, quint16(port));
+    fincept::debug::assert_not_main_thread("Redis waitForConnected");
     if (!sock.waitForConnected(timeout))
-        return cd_fail(ErrorCode::UpstreamDown, cd_tr("Could not connect to Redis at %1:%2 — %3").arg(host).arg(port).arg(sock.errorString()));
+        return cd_fail(ErrorCode::UpstreamDown,
+                       cd_tr("Could not connect to Redis at %1:%2 — %3").arg(host).arg(port).arg(sock.errorString()));
     CdResp resp(sock, timeout, cancel);
     bool ok = true;
     auto err_of = [](const QJsonValue& v) { return v.isObject() ? v.toObject().value("error").toString() : QString(); };
@@ -1346,13 +1385,15 @@ SourceReply cd_run_redis(const SourceRequest& req, const CancelToken& cancel) {
         if (!ok)
             return cd_fail(ErrorCode::UpstreamDown, cd_tr("Redis closed the connection during AUTH"));
         if (!err_of(a).isEmpty())
-            return cd_fail(ErrorCode::AuthFailed, cd_tr("Redis rejected the password: %1").arg(redact_secrets(err_of(a), {pass})));
+            return cd_fail(ErrorCode::AuthFailed,
+                           cd_tr("Redis rejected the password: %1").arg(redact_secrets(err_of(a), {pass})));
     }
     const int dbi = cd_int(req.config, "database", 0);
     if (dbi > 0) {
         const QJsonValue s = resp.call({"SELECT", QByteArray::number(dbi)}, &ok);
         if (ok && !err_of(s).isEmpty())
-            return cd_fail(ErrorCode::BadArgs, cd_tr("SELECT %1 failed: %2").arg(dbi).arg(err_of(s)), QStringLiteral("database"));
+            return cd_fail(ErrorCode::BadArgs, cd_tr("SELECT %1 failed: %2").arg(dbi).arg(err_of(s)),
+                           QStringLiteral("database"));
     }
     const qint64 latency = clock.elapsed();
     if (req.op == SourceOp::Test) {
@@ -1360,7 +1401,8 @@ SourceReply cd_run_redis(const SourceRequest& req, const CancelToken& cancel) {
         if (!ok)
             return cd_fail(ErrorCode::UpstreamDown, cd_tr("No answer to INFO"));
         if (err_of(info).contains(QLatin1String("NOAUTH")))
-            return cd_fail(ErrorCode::AuthFailed, cd_tr("Redis requires a password (NOAUTH)"), QStringLiteral("password"));
+            return cd_fail(ErrorCode::AuthFailed, cd_tr("Redis requires a password (NOAUTH)"),
+                           QStringLiteral("password"));
         if (!err_of(info).isEmpty())
             return cd_fail(ErrorCode::Unknown, err_of(info));
         DataTable t;
@@ -1390,7 +1432,8 @@ SourceReply cd_run_redis(const SourceRequest& req, const CancelToken& cancel) {
             if (!ok)
                 break;
             if (!err_of(v).isEmpty())
-                return cd_fail(err_of(v).contains(QLatin1String("NOAUTH")) ? ErrorCode::AuthFailed : ErrorCode::Unknown, err_of(v));
+                return cd_fail(err_of(v).contains(QLatin1String("NOAUTH")) ? ErrorCode::AuthFailed : ErrorCode::Unknown,
+                               err_of(v));
             cursor = v.toArray().at(0).toString().toUtf8();
             for (const QJsonValue& k : v.toArray().at(1).toArray())
                 if (rows.size() < req.limit)
@@ -1430,7 +1473,8 @@ SourceReply cd_run_redis(const SourceRequest& req, const CancelToken& cancel) {
         const QJsonArray a = resp.call({"LRANGE", key, "0", n}, &ok).toArray();
         for (int i = 0; i < a.size(); ++i) {
             const QJsonDocument doc = QJsonDocument::fromJson(a.at(i).toString().toUtf8());
-            rows.append(doc.isObject() ? doc.object() : QJsonObject{{"index", i}, {"value", typed_text_cell(a.at(i).toString())}});
+            rows.append(doc.isObject() ? doc.object()
+                                       : QJsonObject{{"index", i}, {"value", typed_text_cell(a.at(i).toString())}});
         }
     } else if (type == QLatin1String("set")) {
         for (const QJsonValue& v : resp.call({"SMEMBERS", key}, &ok).toArray())
@@ -1441,7 +1485,8 @@ SourceReply cd_run_redis(const SourceRequest& req, const CancelToken& cancel) {
         for (int i = 0; i + 1 < a.size(); i += 2)
             rows.append(QJsonObject{{"member", a.at(i)}, {"score", typed_text_cell(a.at(i + 1).toString())}});
     } else if (type == QLatin1String("stream")) {
-        for (const QJsonValue& e : resp.call({"XRANGE", key, "-", "+", "COUNT", QByteArray::number(req.limit)}, &ok).toArray()) {
+        for (const QJsonValue& e :
+             resp.call({"XRANGE", key, "-", "+", "COUNT", QByteArray::number(req.limit)}, &ok).toArray()) {
             QJsonObject row{{"id", e.toArray().at(0)}};
             const QJsonArray f = e.toArray().at(1).toArray();
             for (int i = 0; i + 1 < f.size(); i += 2)
@@ -1470,17 +1515,21 @@ SourceReply cd_run_memcached(const SourceRequest& req, const CancelToken& cancel
     QElapsedTimer clock;
     clock.start();
     sock.connectToHost(host, quint16(port));
+    fincept::debug::assert_not_main_thread("Memcached waitForConnected");
     if (!sock.waitForConnected(10000))
-        return cd_fail(ErrorCode::UpstreamDown, cd_tr("Could not connect to %1:%2 — %3").arg(host).arg(port).arg(sock.errorString()));
+        return cd_fail(ErrorCode::UpstreamDown,
+                       cd_tr("Could not connect to %1:%2 — %3").arg(host).arg(port).arg(sock.errorString()));
     const qint64 latency = clock.elapsed();
     sock.write("stats\r\n");
     QByteArray buf;
     while (!buf.contains("END\r\n") && !buf.startsWith("ERROR")) {
+        fincept::debug::assert_not_main_thread("Memcached waitForReadyRead");
         if (cd_cancelled(cancel) || !sock.waitForReadyRead(10000))
             return cd_fail(ErrorCode::UpstreamDown, cd_tr("The server did not answer \"stats\""));
         buf += sock.readAll();
     }
     sock.write("quit\r\n");
+    fincept::debug::assert_not_main_thread("Memcached waitForBytesWritten");
     sock.waitForBytesWritten(1000);
     DataTable t;
     t.columns = {QStringLiteral("stat"), QStringLiteral("value")};
@@ -1522,8 +1571,8 @@ QString sql_driver_for(const QString& flavour, QString* why, QString* fix) {
                 db.open();
                 const QString e = db.lastError().text().toLower();
                 // "Data source name not found and no default driver specified" = driver not installed.
-                found = !(e.contains(QLatin1String("data source name not found")) || e.contains(QLatin1String("can't open lib")) ||
-                          e.contains(QLatin1String("file not found")));
+                found = !(e.contains(QLatin1String("data source name not found")) ||
+                          e.contains(QLatin1String("can't open lib")) || e.contains(QLatin1String("file not found")));
                 db.close();
             }
             QSqlDatabase::removeDatabase(name);
@@ -1555,8 +1604,9 @@ TypeSupport effective_support(const QString& type_id) {
             if (t.profile != QLatin1String("sqlite")) {
                 // Cheap check only (plugin present); the full probe runs on the worker with TEST.
                 const QString native = cd_native_driver(t.profile);
-                const bool maybe = (!native.isEmpty() && QSqlDatabase::isDriverAvailable(native)) ||
-                                   (!cd_odbc_drivers(t.profile).isEmpty() && QSqlDatabase::isDriverAvailable(QStringLiteral("QODBC")));
+                const bool maybe =
+                    (!native.isEmpty() && QSqlDatabase::isDriverAvailable(native)) ||
+                    (!cd_odbc_drivers(t.profile).isEmpty() && QSqlDatabase::isDriverAvailable(QStringLiteral("QODBC")));
                 if (!maybe) {
                     t.supported = false;
                     t.reason = cd_tr("No database driver for this engine is part of this build on this platform.");

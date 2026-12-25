@@ -31,6 +31,24 @@
 
 namespace fincept::portfolio {
 
+/// How a holding's cost basis in the portfolio's base currency is FX-converted.
+enum class CostFxBasis {
+    PurchaseDate, ///< Historical FX rate at purchase date (default)
+    CurrentSpot,  ///< Today's spot FX rate
+};
+
+inline CostFxBasis cost_fx_basis_from_string(const QString& s) {
+    if (s.trimmed().compare(QLatin1String("current_spot"), Qt::CaseInsensitive) == 0 ||
+        s.trimmed().compare(QLatin1String("spot"), Qt::CaseInsensitive) == 0 ||
+        s.trimmed().compare(QLatin1String("today"), Qt::CaseInsensitive) == 0)
+        return CostFxBasis::CurrentSpot;
+    return CostFxBasis::PurchaseDate;
+}
+
+inline QString cost_fx_basis_to_string(CostFxBasis b) {
+    return b == CostFxBasis::CurrentSpot ? QStringLiteral("current_spot") : QStringLiteral("purchase_date");
+}
+
 struct ValuationInputs {
     Portfolio portfolio;
     QVector<PortfolioAsset> assets;
@@ -40,6 +58,8 @@ struct ValuationInputs {
     std::function<std::optional<double>(const QString& ccy_major)> spot_fx;
     /// Sector fallback for assets whose stored sector is empty (optional).
     std::function<QString(const QString& symbol)> sector_for;
+    /// FX basis for converting open cost basis to the base currency.
+    CostFxBasis cost_fx_basis = CostFxBasis::PurchaseDate;
 };
 
 PortfolioSummary value_portfolio(const ValuationInputs& in);

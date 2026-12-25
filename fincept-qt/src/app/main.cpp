@@ -21,19 +21,17 @@
 #include "core/config/EditionIdentity.h"
 #include "core/config/ProfileManager.h"
 #include "core/crash/CrashHandler.h"
-#include "core/debug/UiStallMonitor.h"
 #include "core/currency/CurrencyManager.h"
-#include "core/market/MarketSessions.h"
-#include "ui/formatting/FormatSettingsStore.h"
+#include "core/debug/UiStallMonitor.h"
 #include "core/i18n/LanguageManager.h"
 #include "core/keys/KeyConfigManager.h"
 #include "core/layout/DockLayoutSelftest.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketSessions.h"
 #include "core/privacy/LogRedact.h"
 #include "core/session/ScreenStateManager.h"
-#include "core/session/ShutdownReason.h"
-#include "ui/navigation/KeyRouting.h"
 #include "core/session/SessionManager.h"
+#include "core/session/ShutdownReason.h"
 #include "core/symbol/SymbolGroup.h"
 #include "core/symbol/SymbolRef.h"
 #include "core/window/WindowRegistry.h"
@@ -46,8 +44,8 @@
 #include "mcp/core/CoreToolsSelfTest.h"
 #include "mcp/server/McpServerSelfTest.h"
 #include "network/http/HttpClient.h"
-#include "python/PythonSetupManager.h"
 #include "python/PythonRunner.h"
+#include "python/PythonSetupManager.h"
 #include "python/PythonWorker.h"
 #include "screens/launchpad/LaunchpadScreen.h"
 #include "screens/recovery/CrashRecoveryDialog.h"
@@ -84,6 +82,7 @@
 #include "services/maritime/MaritimeService.h"
 #include "services/maritime/PortsCatalog.h"
 #include "services/markets/MarketDataService.h"
+#include "services/markets/WatchlistAlertService.h"
 #include "services/news/NewsService.h"
 #include "services/notebooks/NotebookLibraryService.h"
 #include "services/options/FiiDiiService.h"
@@ -110,22 +109,24 @@
 #include "storage/repositories/SettingsRepository.h"
 #include "storage/sqlite/CacheDatabase.h"
 #include "storage/sqlite/Database.h"
-#include "storage/sqlite/migrations/MigrationRunner.h"
 #include "storage/sqlite/SqliteSupport.h"
+#include "storage/sqlite/migrations/MigrationRunner.h"
 #include "storage/workspace/CrashRecovery.h"
 #include "storage/workspace/WorkspaceSnapshotRing.h"
 #include "trading/AccountManager.h"
 #include "trading/DataStreamManager.h"
 #include "trading/ExchangeService.h"
 #include "trading/ExchangeSessionManager.h"
+#include "trading/LatencyTracker.h"
 #include "trading/OrderThreadPool.h"
-#include "services/markets/WatchlistAlertService.h"
 #include "trading/PaperMarkService.h"
 #include "trading/PaperTradingSelftest.h"
 #include "trading/UnifiedPortfolioService.h"
 #include "trading/replication/PortfolioReplicationSelftest.h"
-#include "ui/notifications/DesktopNotifier.h"
 #include "ui/charts/ChartKitSelftest.h"
+#include "ui/formatting/FormatSettingsStore.h"
+#include "ui/navigation/KeyRouting.h"
+#include "ui/notifications/DesktopNotifier.h"
 #include "ui/tables/LiveTableSelftest.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
@@ -140,8 +141,8 @@
 #include <QHash>
 #include <QLibrary>
 #include <QMessageBox>
-#include <QPointer>
 #include <QMutex>
+#include <QPointer>
 #include <QPushButton>
 #include <QSessionManager>
 #include <QSettings>
@@ -795,6 +796,7 @@ int main(int argc, char* argv[]) {
                     fincept::db::checkpoint_truncate(conn);
                     cache.close();
                 }
+                fincept::trading::LatencyTracker::instance().shutdown();
                 fincept::Database::instance().shutdown();
                 // Last post-routine before the logger's own flush (post-routines run in
                 // reverse order of registration) — also reached when exec() never
@@ -1365,6 +1367,8 @@ int main(int argc, char* argv[]) {
     fincept::register_migration_v064(); // M&A saved cases, Alt Investments fund book / holdings / DD
     fincept::register_migration_v065(); // Derivatives position book + saved strategies
     fincept::register_migration_v066(); // Notes board (v065 is the Derivatives position book)
+    fincept::register_migration_v067(); // Order/data latency tracking logs (LatencyTracker)
+    fincept::register_migration_v068(); // Paper trading GTT orders
 
     // ── Open the main database ────────────────────────────────────────────────
     // The terminal never runs without its database. Every failure ends in a
@@ -1667,6 +1671,12 @@ int main(int argc, char* argv[]) {
         // account map is populated from the now-open DB, so configured brokers
         // survive restarts instead of vanishing.
         fincept::trading::AccountManager::instance().reload_from_db();
+
+        // Start background SQLite persistence for order/data latency records.
+        // Inherits Database::open()'s negotiated journal mode (set_journal_mode=false).
+        fincept::trading::LatencyTracker::instance().start_persistence(
+            fincept::Database::instance().path(), fincept::trading::LatencyTracker::kDefaultDataRetentionDays,
+            /*set_journal_mode=*/false);
 
         // Prune news articles older than 30 days, OFF the GUI thread: it is a
         // bulk DELETE whose FTS trigger fires per row. NewsArticleRepository goes
