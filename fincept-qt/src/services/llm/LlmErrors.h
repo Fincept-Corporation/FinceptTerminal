@@ -100,7 +100,7 @@ inline QString make_fincept_error(LlmErrorKind kind, const QString& raw = {}, co
     return raw;
 }
 
-/// A request to the Fincept API (api.fincept.in — NEVER a third-party provider:
+/// A request to the Fincept API (api.finceptterminal.ai — NEVER a third-party provider:
 /// an OpenAI 401 is about the user's OpenAI key) was refused, by a client with
 /// its own QNetworkAccessManager, so HttpClient never saw the reply. Reports it:
 ///   401 → AuthManager::handle_unauthorized(sent_session_token, session_expired)

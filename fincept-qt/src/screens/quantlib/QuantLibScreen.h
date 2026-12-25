@@ -34,7 +34,7 @@ struct QuantModule {
 };
 
 /// QuantLib Suite -- 18 quantitative analysis modules over the
-/// api.fincept.in/quantlib REST API (catalog in QuantLibScreen_Data.cpp).
+/// api.finceptterminal.ai/quantlib REST API (catalog in QuantLibScreen_Data.cpp).
 ///
 /// Left: modules / sub-panels with the plan's access badge (FREE · 1 CR · PRO).
 /// Centre: endpoint picker (with search across all modules), the access note

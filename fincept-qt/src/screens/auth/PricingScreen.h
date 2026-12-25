@@ -27,7 +27,7 @@ namespace fincept::screens {
 /// release after signing in (WindowFrame_Auth.cpp).
 ///
 /// Checkout: POST /user/generate-checkout-token {plan_id} → opens
-/// https://fincept.in/checkout?token=…&plan=… and polls the profile every 10 s
+/// https://finceptterminal.ai/checkout?token=…&plan=… and polls the profile every 10 s
 /// (10 min max) until the purchase shows on the account: a new
 /// last_credit_purchase_at, a later pass end, or a move to a paid plan. The
 /// current paid plan can be bought again (RENEW / ADD CREDITS).

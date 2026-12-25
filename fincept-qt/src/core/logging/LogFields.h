@@ -2,7 +2,7 @@
 // Key=value fields for log lines — policy B.3 ("Plain sentence key=value key=\"v w\"").
 //
 //   LOG_WARN("HTTP", logf("HTTP request failed", {{"status", status}, {"url", url}, {"error", err}}));
-//   → [ts] [WARN] [HTTP] HTTP request failed status=404 url=https://api.fincept.in/macro/x error="Not Found"
+//   → [ts] [WARN] [HTTP] HTTP request failed status=404 url=https://api.finceptterminal.ai/macro/x error="Not Found"
 //
 // logf() sits inside the LOG_* macro's message argument, so nothing here runs (no field is
 // converted, no string is built) when the level is off. Pure functions, no state, thread-safe.

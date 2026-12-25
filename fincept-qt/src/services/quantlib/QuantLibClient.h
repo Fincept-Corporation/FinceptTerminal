@@ -1,5 +1,5 @@
 #pragma once
-// QuantLibClient.h — HTTP client for the api.fincept.in/quantlib/* routes.
+// QuantLibClient.h — HTTP client for the api.finceptterminal.ai/quantlib/* routes.
 // Used by the QuantLib screen (src/screens/quantlib).
 
 #include "mcp/McpTypes.h"

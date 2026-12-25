@@ -45,7 +45,7 @@ constexpr qint64 kCloudBackoffBaseMs = 30'000;     // after a failing pass: 30 s
 constexpr qint64 kCloudBackoffMaxMs = 30 * 60'000; // ... capped at 30 min
 
 // Availability check: one cheap authenticated GET on a /v1 resource the cloud
-// API serves (finceptgo implements it). api.fincept.in has no /v1 routes: 404.
+// API serves (finceptgo implements it). api.finceptterminal.ai has no /v1 routes: 404.
 constexpr const char* kCloudProbeEndpoint = "/watchlists";
 // Device-local record of the pause already announced (see pause_unavailable).
 constexpr const char* kCloudPauseNoticeKey = "cloud.pause_notice";
@@ -271,7 +271,7 @@ void CloudSyncEngine::set_master_enabled(bool on) {
             return; // the pending check answers via enable_finished
         // Ask the service first. Enabling used to flip the flag, copy the whole
         // local DB to a "-precloud-" backup and queue every domain even though
-        // api.fincept.in has no /v1 API — so every domain just showed http_404.
+        // api.finceptterminal.ai has no /v1 API — so every domain just showed http_404.
         enable_pending_ = true;
         probing_ = true;
         probe_service([this](Availability a, int http_status) {

@@ -675,7 +675,7 @@ void LoginScreen::retranslateUi() {
     if (auto* ent_hint = findChild<QLabel*>(QStringLiteral("loginEnterpriseHint")))
         ui::enterprise::set_mention_text(
             ent_hint, tr("Enterprise customer? Enterprise has its own sign-in and installer"),
-            tr("fincept.in/enterprise ↗"),
+            tr("finceptterminal.ai/enterprise ↗"),
             ui::enterprise::url_with_ref(ui::enterprise::site_url(), QStringLiteral("login")));
 
     if (mfa_title_)

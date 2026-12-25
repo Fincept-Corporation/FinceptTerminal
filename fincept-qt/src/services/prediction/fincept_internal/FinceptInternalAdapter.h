@@ -16,8 +16,8 @@ namespace fincept::services::prediction::fincept_internal {
 /// settles in $FNCPT — see `plans/crypto-center-future-phases.md` §4.
 ///
 /// **Endpoint resolution:** the adapter reads `fincept.markets_endpoint`
-/// from `SecureStorage`. Examples: `https://markets.fincept.in/api/v1`,
-/// `wss://markets.fincept.in/ws`. When unset, the adapter operates in
+/// from `SecureStorage`. Examples: `https://markets.finceptterminal.ai/api/v1`,
+/// `wss://markets.finceptterminal.ai/ws`. When unset, the adapter operates in
 /// **demo mode** — every read method emits a curated mock dataset (the
 /// three example markets from plan §4.2: "Fed cuts in May 2026",
 /// "NYC max 80F+ on May 1", "$FNCPT > $0.0001 by month end") and every

@@ -308,7 +308,7 @@ AboutScreen::AboutScreen(QWidget* parent) : QWidget(parent) {
             pvl->addLayout(cta_row);
 
             // Footer link
-            auto* foot = makeLinkLabel(QStringLiteral("fincept.in/enterprise"),
+            auto* foot = makeLinkLabel(QStringLiteral("finceptterminal.ai/enterprise"),
                                        ui::enterprise::url_with_ref(ui::enterprise::site_url(), QStringLiteral("about")),
                                        QString("color: %1; font-size: " + fincept::ui::fonts::px(-3) + "px; background: transparent; "
                                                "padding: 6px 14px; border-top: 1px solid %2; ")
@@ -456,7 +456,7 @@ AboutScreen::AboutScreen(QWidget* parent) : QWidget(parent) {
             {tr("Documentation"), "https://github.com/Fincept-Corporation/FinceptTerminal/tree/main/docs"},
             {tr("Contributing Guide"),
              "https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/docs/CONTRIBUTING.md"},
-            {tr("Official Website"), "https://fincept.in"},
+            {tr("Official Website"), "https://finceptterminal.ai"},
         };
 
         for (int i = 0; i < 6; ++i) {

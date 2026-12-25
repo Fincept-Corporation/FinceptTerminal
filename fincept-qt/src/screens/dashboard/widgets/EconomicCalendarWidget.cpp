@@ -164,7 +164,7 @@ EconomicCalendarWidget::EconomicCalendarWidget(const QJsonObject& cfg, QWidget* 
 
     // User-driven refresh button on the BaseWidget title bar — force the
     // hub to refresh the topic. Per-producer rate limit (2/sec) still
-    // applies, so rage-clicking can't hammer api.fincept.in.
+    // applies, so rage-clicking can't hammer api.finceptterminal.ai.
     //
     // We must show the loading overlay BEFORE the request — otherwise the
     // click feels dead when the producer returns the same cached payload

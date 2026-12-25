@@ -52,7 +52,7 @@ QString partnership_mailto();
 
 /// `base` tagged with `ref=terminal-<placement>` so the website can attribute
 /// visits to an in-app placement (toolbar, statusbar, popup, dashboard,
-/// pricing, about, setup, ai, lock, ...). Only fincept.in URLs are tagged; any
+/// pricing, about, setup, ai, lock, ...). Only finceptterminal.ai URLs are tagged; any
 /// other URL (e.g. the meeting booking page, a mailto: link) and an empty
 /// placement return `base`.
 QString url_with_ref(const QString& base, const QString& placement);

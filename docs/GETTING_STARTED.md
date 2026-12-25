@@ -12,7 +12,7 @@ Fincept Terminal is a native C++20 desktop terminal for financial research — Q
 It ships in **two editions on one data core**:
 
 - **Open source** (this repository) — AGPL-3.0, free for learning, personal use and academic research. Ships one release a month. **This guide covers building it.**
-- **[Enterprise](https://fincept.in/enterprise)** — the private, closed-source build for funds, family offices and research desks: 41 modules, proprietary datasets, multi-agent research, SSO and an SLA — current prices at [fincept.in/pricing](https://fincept.in/pricing). It is a separate product and is not built from this repository.
+- **[Enterprise](https://finceptterminal.ai/enterprise)** — the private, closed-source build for funds, family offices and research desks: 41 modules, proprietary datasets, multi-agent research, SSO and an SLA — current prices at [finceptterminal.ai/pricing](https://finceptterminal.ai/pricing). It is a separate product and is not built from this repository.
 
 ### The Big Picture
 
@@ -27,7 +27,7 @@ It ships in **two editions on one data core**:
 - Native C++ performance — no browser/JS overhead
 - Built by the community, for the community
 
-Contributions land in the open-source edition. Private datasets, point-in-time history, included AI credits and live execution are [Enterprise](https://fincept.in/enterprise) features.
+Contributions land in the open-source edition. Private datasets, point-in-time history, included AI credits and live execution are [Enterprise](https://finceptterminal.ai/enterprise) features.
 
 ### Technology Decisions (and Why)
 

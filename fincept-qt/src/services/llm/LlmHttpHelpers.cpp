@@ -147,7 +147,7 @@ LlmService::HttpResult LlmService::blocking_get(const QString& url, const QMap<Q
 }
 
 // ── QEventLoop-based HTTP ──────────────────────────────────────────────────
-// Required for endpoints behind Cloudflare (api.fincept.in) because
+// Required for endpoints behind Cloudflare (api.finceptterminal.ai) because
 // QNetworkAccessManager needs an event loop to process TLS/SSL handshakes
 // and HTTP redirects.
 LlmService::HttpResult LlmService::eventloop_request(const QString& method, const QString& url, const QByteArray& body,

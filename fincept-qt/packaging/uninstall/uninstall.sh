@@ -443,7 +443,8 @@ remove_packages_linux() {
 
     # The legacy package name "fincept-terminal" is ALSO the private build's
     # package. This terminal's releases up to 4.5.2 carry the project's GitHub URL
-    # as Homepage (deb) / URL (rpm); the private build's carry https://fincept.in.
+    # as Homepage (deb) / URL (rpm); the private build's carry
+    # https://fincept.in or https://finceptterminal.ai.
     # Only a package with this edition's URL is removed; any other is reported.
     local legacy_url=""
     if command -v dpkg-query >/dev/null 2>&1 &&

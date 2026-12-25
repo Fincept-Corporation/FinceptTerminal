@@ -22,7 +22,7 @@ constexpr const char* kMacroCalTopic = "econ:fincept:upcoming_events";
 
 // Path appended to AppConfig::api_base_url(). Requests go through the shared
 // HttpClient, which attaches the signed-in user's session key (X-API-Key /
-// X-Session-Token) to same-host api.fincept.in requests — so no endpoint key
+// X-Session-Token) to same-host api.finceptterminal.ai requests — so no endpoint key
 // is baked into the binary.
 constexpr const char* kMacroCalPath = "/macro/upcoming-events?limit=200";
 

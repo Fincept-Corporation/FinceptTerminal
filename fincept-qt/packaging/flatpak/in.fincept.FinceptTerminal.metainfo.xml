@@ -33,7 +33,7 @@
 
   <launchable type="desktop-id">in.fincept.FinceptTerminal.desktop</launchable>
 
-  <url type="homepage">https://fincept.in</url>
+  <url type="homepage">https://finceptterminal.ai</url>
   <url type="bugtracker">https://github.com/Fincept-Corporation/FinceptTerminal/issues</url>
   <url type="help">https://discord.gg/ae87a8ygbN</url>
   <url type="vcs-browser">https://github.com/Fincept-Corporation/FinceptTerminal</url>

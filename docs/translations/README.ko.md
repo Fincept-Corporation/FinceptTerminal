@@ -9,7 +9,7 @@
 > | **Exclusive+** | **30달러** /사용자/월 |
 > | **Exclusive Pro** ⭐ 가장 인기 | **45달러** /사용자/월 |
 >
-> [![Enterprise 시작하기 →](https://img.shields.io/badge/Enterprise_%EC%8B%9C%EC%9E%91%ED%95%98%EA%B8%B0_%E2%86%92-C06524?style=for-the-badge)](https://fincept.in/enterprise/signup) &nbsp; [![플랜 비교](https://img.shields.io/badge/%ED%94%8C%EB%9E%9C_%EB%B9%84%EA%B5%90-1F2328?style=for-the-badge)](https://fincept.in/pricing)
+> [![Enterprise 시작하기 →](https://img.shields.io/badge/Enterprise_%EC%8B%9C%EC%9E%91%ED%95%98%EA%B8%B0_%E2%86%92-C06524?style=for-the-badge)](https://finceptterminal.ai/enterprise/signup) &nbsp; [![플랜 비교](https://img.shields.io/badge/%ED%94%8C%EB%9E%9C_%EB%B9%84%EA%B5%90-1F2328?style=for-the-badge)](https://finceptterminal.ai/pricing)
 >
 > <sub>연간 약정 없음, 언제든 해지 가능 · 이 오픈소스 저장소는 AGPL-3.0으로 계속 무료</sub>
 
@@ -26,7 +26,7 @@
 
 기관 수준의 금융 분석, AI 자동화, 무제한 데이터 연결을 갖춘 최첨단 금융 인텔리전스 플랫폼.
 
-[📥 다운로드](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://fincept.in/enterprise) · [💳 요금제](https://fincept.in/pricing) · [📖 매뉴얼](https://fincept.in/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
+[📥 다운로드](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://finceptterminal.ai/enterprise) · [💳 요금제](https://finceptterminal.ai/pricing) · [📖 매뉴얼](https://finceptterminal.ai/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
 
 https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
 **Fincept Terminal**은 금융 리서치를 위한 네이티브 C++20 데스크톱 터미널입니다. Qt6 UI, 내장 Python 3.11 분석 엔진, 단일 바이너리로 동작하며 Electron을 쓰지 않습니다. 오픈소스 연구 프로젝트이자, 폐쇄적인 유료 금융 터미널을 대신할 무료 대안입니다.
 
-하나의 데이터 코어 위에 두 에디션이 있습니다. **[Enterprise](https://fincept.in/enterprise)** 는 팀이 매일 개발하는 비공개 클로즈드소스 빌드로, 펀드·패밀리 오피스·리서치 데스크를 위한 것입니다. **이 저장소**는 학습·개인 사용·학술 연구를 위한 무료 AGPL-3.0 에디션이며 월 1회 릴리스됩니다.
+하나의 데이터 코어 위에 두 에디션이 있습니다. **[Enterprise](https://finceptterminal.ai/enterprise)** 는 팀이 매일 개발하는 비공개 클로즈드소스 빌드로, 펀드·패밀리 오피스·리서치 데스크를 위한 것입니다. **이 저장소**는 학습·개인 사용·학술 연구를 위한 무료 AGPL-3.0 에디션이며 월 1회 릴리스됩니다.
 
 학생·취미 사용자·연구자라면 오픈 빌드를 쓰세요. 회사이거나 터미널로 수익을 낸다면 Enterprise를 쓰세요. AGPL 카피레프트가 적용되지 않고, 오픈 빌드의 실제 비용은 상한 없이 토큰 단위로 청구되는 본인의 데이터·LLM 요금이기 때문입니다.
 
@@ -51,13 +51,13 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | **트레이딩** | 모의 매매 + 본인 브로커를 통한 실거래 | 관리형 실시간 라우팅, 체결 분석, 우선 SLA |
 | **통제** | — | SSO/SAML, 감사 로그, RBAC, SLA 기반 지원 |
 
-[**Enterprise 보기 →**](https://fincept.in/enterprise) · [전체 비교](https://fincept.in/comparison) · [요금제](https://fincept.in/pricing) · [FAQ](https://fincept.in/faq)
+[**Enterprise 보기 →**](https://finceptterminal.ai/enterprise) · [전체 비교](https://finceptterminal.ai/comparison) · [요금제](https://finceptterminal.ai/pricing) · [FAQ](https://finceptterminal.ai/faq)
 
 ---
 
 ## Enterprise
 
-여섯 개 데스크에 걸친 41개 모듈 — 에이전트 리서치, 퀀트 랩과 백테스팅, 심층 펀더멘털 리서치, 마켓과 실행, 매크로와 글로벌 인텔리전스, 그리고 나만의 워크스페이스. 모두 [700쪽 매뉴얼](https://fincept.in/manual)에 정리되어 있습니다.
+여섯 개 데스크에 걸친 41개 모듈 — 에이전트 리서치, 퀀트 랩과 백테스팅, 심층 펀더멘털 리서치, 마켓과 실행, 매크로와 글로벌 인텔리전스, 그리고 나만의 워크스페이스. 모두 [700쪽 매뉴얼](https://finceptterminal.ai/manual)에 정리되어 있습니다.
 
 | | **Exclusive** | **Exclusive+** | **Exclusive Pro** ★ |
 |---|---|---|---|
@@ -66,11 +66,11 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | 딥 리서치 + 에이전트 팀 | — | ✓ | ✓ |
 | 실시간 거래 + 알고 | — | — | ✓ |
 
-월 단위 결제, 연간 약정 없음, 최소 좌석 수 없음 — 연간 **사용자당 180~540달러**로, 블룸버그 단말 한 좌석 약 27,000달러와 비교됩니다. 분기 결제와 대학 조건은 [가격 페이지](https://fincept.in/pricing)에서 확인하세요. 협상 가격도 별도 상용 라이선스도 없습니다.
+월 단위 결제, 연간 약정 없음, 최소 좌석 수 없음 — 연간 **사용자당 180~540달러**로, 블룸버그 단말 한 좌석 약 27,000달러와 비교됩니다. 분기 결제와 대학 조건은 [가격 페이지](https://finceptterminal.ai/pricing)에서 확인하세요. 협상 가격도 별도 상용 라이선스도 없습니다.
 
 Enterprise는 별도 계정이 필요합니다 — 무료 Fincept 계정으로는 로그인되지 않습니다.
 
-[**계정 만들기**](https://fincept.in/enterprise/signup) · [**데모 예약**](https://calendly.com/nikultilak/fincept-terminal-demo)
+[**계정 만들기**](https://finceptterminal.ai/enterprise/signup) · [**데모 예약**](https://calendly.com/nikultilak/fincept-terminal-demo)
 
 ---
 
@@ -80,7 +80,7 @@ Enterprise는 별도 계정이 필요합니다 — 무료 Fincept 계정으로�
 
 **소스에서 빌드** — Linux/macOS: `git clone … && ./setup.sh`. Windows, 수동 빌드, 고정된 툴체인(**CMake 3.27.7 · Ninja 1.11.1 · Qt 6.8.3 · Python 3.11.9**), 문제 해결은 **[docs/GETTING_STARTED.md](../GETTING_STARTED.md)** 를 참고하세요. 버전은 고정되어 있으며 그보다 높거나 낮은 버전은 지원되지 않습니다.
 
-> Enterprise 빌드를 찾으시나요? Windows, macOS, Linux용 서명된 설치 파일이 Enterprise 로그인 뒤에 준비되어 있습니다 — [여기서 받으세요](https://fincept.in/enterprise).
+> Enterprise 빌드를 찾으시나요? Windows, macOS, Linux용 서명된 설치 파일이 Enterprise 로그인 뒤에 준비되어 있습니다 — [여기서 받으세요](https://finceptterminal.ai/enterprise).
 
 ---
 
@@ -134,13 +134,13 @@ Enterprise는 별도 계정이 필요합니다 — 무료 Fincept 계정으로�
 
 **AGPL-3.0-or-later** — 전문은 [LICENSE](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE)에 있습니다.
 
-개인 사용, 학습, 학술 연구에는 무료입니다. AGPL-3.0은 **관대한 라이선스가 아니라 강한 카피레프트**입니다. 수정한 빌드를 배포하거나 다른 사람이 접근하는 서비스로 운영하면, 변경 사항을 동일한 라이선스로 공개해야 합니다. 대부분의 법무팀에게는 이 한 줄에서 논의가 끝납니다. 그래서 기업들은 독점 라이선스이며 관리할 카피레프트 의무가 없는 **[Enterprise](https://fincept.in/enterprise)** 를 선택합니다. 배포하지 않는 개인 사용에는 아무 의무도 없습니다.
+개인 사용, 학습, 학술 연구에는 무료입니다. AGPL-3.0은 **관대한 라이선스가 아니라 강한 카피레프트**입니다. 수정한 빌드를 배포하거나 다른 사람이 접근하는 서비스로 운영하면, 변경 사항을 동일한 라이선스로 공개해야 합니다. 대부분의 법무팀에게는 이 한 줄에서 논의가 끝납니다. 그래서 기업들은 독점 라이선스이며 관리할 카피레프트 의무가 없는 **[Enterprise](https://finceptterminal.ai/enterprise)** 를 선택합니다. 배포하지 않는 개인 사용에는 아무 의무도 없습니다.
 
-Fincept는 이 저장소에 대해 더 이상 별도의 상용 또는 학술 라이선스를 판매하지 않습니다. 상업적·기업·대학 용도는 위에 공개된 가격의 **[Fincept Terminal Enterprise](https://fincept.in/enterprise)** 가 담당합니다.
+Fincept는 이 저장소에 대해 더 이상 별도의 상용 또는 학술 라이선스를 판매하지 않습니다. 상업적·기업·대학 용도는 위에 공개된 가격의 **[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise)** 가 담당합니다.
 
 **상표.** "Fincept", "Fincept Terminal" 및 Fincept 로고는 Fincept Corporation의 상표입니다. 포크, 파생물, 리브랜딩 제품, 상용 제품에서 사용하려면 사전 서면 허가가 필요합니다.
 
-문의: [support@fincept.in](mailto:support@fincept.in) · [이용약관](https://fincept.in/terms) · [개인정보처리방침](https://fincept.in/privacy)
+문의: [support@fincept.in](mailto:support@fincept.in) · [이용약관](https://finceptterminal.ai/terms) · [개인정보처리방침](https://finceptterminal.ai/privacy)
 
 © 2025–2026 Fincept Corporation. All rights reserved.
 

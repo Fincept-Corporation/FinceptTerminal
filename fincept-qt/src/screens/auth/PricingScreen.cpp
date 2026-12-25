@@ -360,9 +360,10 @@ void PricingScreen::retranslateUi() {
     title_label_->setText(tr("PLANS & PRICING"));
     subtitle_label_->setText(tr("Credits power cloud analytics, AI and data in this terminal. Start free — "
                                 "move to Pro when you need more."));
-    footnote_label_->setText(tr("Checkout runs securely on fincept.in and your plan updates here automatically. "
-                                "Fincept Terminal Enterprise is a separate product with its own accounts and "
-                                "billing."));
+    footnote_label_->setText(
+        tr("Checkout runs securely on finceptterminal.ai and your plan updates here automatically. "
+           "Fincept Terminal Enterprise is a separate product with its own accounts and "
+           "billing."));
     back_btn_->setText(tr("← BACK TO TERMINAL"));
     retry_btn_->setText(tr("RETRY"));
 }
@@ -729,7 +730,7 @@ QWidget* PricingScreen::build_plan_card(const auth::SubscriptionPlan& plan) {
         else
             btn->setText(user_paid ? tr("SWITCH TO %1").arg(plan_name) : tr("UPGRADE TO %1").arg(plan_name));
         set_plan_action(btn, PlanAction::Select);
-        note = tr("Secure checkout on fincept.in — opens in your browser");
+        note = tr("Secure checkout on finceptterminal.ai — opens in your browser");
         const QString pid = plan.plan_id;
         connect(btn, &QPushButton::clicked, this, [this, pid]() { on_select_plan(pid); });
     }
@@ -889,7 +890,7 @@ void PricingScreen::on_select_plan(const QString& plan_id) {
             }
 
             // The website depends on this exact path and these parameters.
-            const QString url = QString("https://fincept.in/checkout?token=%1&plan=%2")
+            const QString url = QString("https://finceptterminal.ai/checkout?token=%1&plan=%2")
                                     .arg(QUrl::toPercentEncoding(token), QUrl::toPercentEncoding(plan_id));
             QDesktopServices::openUrl(QUrl(url));
 

@@ -13,7 +13,7 @@
 
 namespace fincept::chat_mode {
 
-/// Singleton service for the api.fincept.in/chat/* REST calls.
+/// Singleton service for the api.finceptterminal.ai/chat/* REST calls.
 /// All callbacks are delivered on the Qt event loop (main thread).
 ///
 /// The agent stream (/chat/agent/stream and …/resume) is not here: every turn is

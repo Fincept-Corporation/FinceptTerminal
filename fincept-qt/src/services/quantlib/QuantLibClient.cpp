@@ -1,4 +1,4 @@
-// QuantLibClient.cpp — HTTP client for the api.fincept.in/quantlib/* routes.
+// QuantLibClient.cpp — HTTP client for the api.finceptterminal.ai/quantlib/* routes.
 
 #include "services/quantlib/QuantLibClient.h"
 

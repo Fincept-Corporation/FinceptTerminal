@@ -110,7 +110,8 @@ void StatusBar::retranslateUi() {
         edition_label_->setText(tr("OPEN SOURCE"));
     if (enterprise_btn_) {
         enterprise_btn_->setText(tr("ENTERPRISE ↗"));
-        enterprise_btn_->setToolTip(tr("Fincept Terminal Enterprise — the private edition for firms (opens fincept.in)"));
+        enterprise_btn_->setToolTip(
+            tr("Fincept Terminal Enterprise — the private edition for firms (opens finceptterminal.ai)"));
     }
 }
 

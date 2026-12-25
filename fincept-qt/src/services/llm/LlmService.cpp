@@ -686,7 +686,7 @@ QMap<QString, QString> LlmService::get_headers() const {
             h["Authorization"] = "Bearer " + api_key_;
         if (p == "openrouter") {
             // Attribution for the openrouter.ai/rankings leaderboard.
-            h["HTTP-Referer"] = "https://fincept.in";
+            h["HTTP-Referer"] = "https://finceptterminal.ai";
             h["X-Title"] = "Fincept Terminal";
         }
     }

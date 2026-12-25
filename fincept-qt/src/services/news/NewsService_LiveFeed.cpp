@@ -33,7 +33,7 @@
 namespace fincept::services {
 
 // Capability switch for the live feed — the one place to turn it on. The
-// default URL is wss://<api host>/ws/news, and api.fincept.in has no WebSocket
+// default URL is wss://<api host>/ws/news, and api.finceptterminal.ai has no WebSocket
 // route at all: every attempt was refused, the badge never lit, and the client
 // reconnected for as long as the News screen was open. Set to true once the
 // backend serves that route and pushes JSON text frames

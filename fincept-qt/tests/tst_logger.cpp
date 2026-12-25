@@ -370,7 +370,9 @@ void TstLogger::text_line_format_is_parseable() {
 
 void TstLogger::log_url_redacts() {
     const QList<QPair<const char*, const char*>> cases = {
+        {"https://api.finceptterminal.ai/market/quote?symbol=AAPL&apikey=SECRETKEY", "https://api.finceptterminal.ai/market/quote?<redacted>"},
         {"https://api.fincept.in/market/quote?symbol=AAPL&apikey=SECRETKEY", "https://api.fincept.in/market/quote?<redacted>"},
+        {"https://api.finceptterminal.ai.example/bot/SECRETKEY", "https://api.finceptterminal.ai.example/<redacted>"},
         {"https://api.opsgenie.com/v2/alerts?apiKey=SECRETKEY", "https://api.opsgenie.com/<redacted>"},
         {"https://api.telegram.org/bot123456:SECRETTOKEN/sendMessage", "https://api.telegram.org/<redacted>"},
         {"https://hooks.slack.com/services/T0/B1/SECRETPATH", "https://hooks.slack.com/<redacted>"},

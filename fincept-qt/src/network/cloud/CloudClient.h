@@ -48,7 +48,7 @@ class CloudClient : public QObject {
 
     void set_credentials(const QString& api_key, const QString& session_token);
     void clear_credentials();
-    void set_base_url(const QString& base); // e.g. https://api.fincept.in/v1
+    void set_base_url(const QString& base); // e.g. https://api.finceptterminal.ai/v1
     QString base_url() const { return base_url_; }
     bool has_credentials() const { return !api_key_.isEmpty(); }
 

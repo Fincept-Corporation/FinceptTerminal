@@ -100,7 +100,7 @@ def _rate_limit_fincept() -> None:
             except Exception:
                 pass
 
-FINCEPT_DEFAULT_URL = "https://api.fincept.in/research/llm"
+FINCEPT_DEFAULT_URL = "https://api.finceptterminal.ai/research/llm"
 
 
 # ── Anthropic tool schema builder ─────────────────────────────────────────────

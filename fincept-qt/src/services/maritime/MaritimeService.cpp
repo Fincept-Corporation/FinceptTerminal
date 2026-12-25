@@ -293,7 +293,7 @@ void MaritimeService::search_vessels_by_area(const AreaSearchParams& params, boo
     if (!force && emit_cached_area(cache_key, kAreaTtlSec))
         return;
 
-    // The deployed API (api.fincept.in, 2026-11) does not know `limit` yet: a
+    // The deployed API (api.finceptterminal.ai, 2026-11) does not know `limit` yet: a
     // world-wide box answers with every vessel (~45k rows, tens of MB) after a
     // query that can run well past the client-wide 20 s. So: a 90 s transfer
     // timeout, the JSON parsed off the GUI thread (post_large), and the

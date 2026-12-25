@@ -12,7 +12,7 @@
 
 namespace fincept::services::maritime {
 
-/// Singleton service for Maritime Intelligence — HTTP calls to api.fincept.in/marine/
+/// Singleton service for Maritime Intelligence — HTTP calls to api.finceptterminal.ai/marine/
 class MaritimeService : public QObject, public fincept::datahub::Producer {
     Q_OBJECT
   public:

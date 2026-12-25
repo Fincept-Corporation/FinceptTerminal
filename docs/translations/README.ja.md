@@ -9,7 +9,7 @@
 > | **Exclusive+** | **30 ドル** /ユーザー/月 |
 > | **Exclusive Pro** ⭐ 人気No.1 | **45 ドル** /ユーザー/月 |
 >
-> [![Enterprise を申し込む →](https://img.shields.io/badge/Enterprise_%E3%82%92%E7%94%B3%E3%81%97%E8%BE%BC%E3%82%80_%E2%86%92-C06524?style=for-the-badge)](https://fincept.in/enterprise/signup) &nbsp; [![プランを比較](https://img.shields.io/badge/%E3%83%97%E3%83%A9%E3%83%B3%E3%82%92%E6%AF%94%E8%BC%83-1F2328?style=for-the-badge)](https://fincept.in/pricing)
+> [![Enterprise を申し込む →](https://img.shields.io/badge/Enterprise_%E3%82%92%E7%94%B3%E3%81%97%E8%BE%BC%E3%82%80_%E2%86%92-C06524?style=for-the-badge)](https://finceptterminal.ai/enterprise/signup) &nbsp; [![プランを比較](https://img.shields.io/badge/%E3%83%97%E3%83%A9%E3%83%B3%E3%82%92%E6%AF%94%E8%BC%83-1F2328?style=for-the-badge)](https://finceptterminal.ai/pricing)
 >
 > <sub>年間契約なし、いつでも解約可能 · このオープンソースリポジトリは AGPL-3.0 のもとで無償のまま</sub>
 
@@ -26,7 +26,7 @@
 
 機関投資家水準の金融分析、AI による自動化、無制限のデータ接続を備えた最先端の金融インテリジェンス・プラットフォーム。
 
-[📥 ダウンロード](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://fincept.in/enterprise) · [💳 料金](https://fincept.in/pricing) · [📖 マニュアル](https://fincept.in/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
+[📥 ダウンロード](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://finceptterminal.ai/enterprise) · [💳 料金](https://finceptterminal.ai/pricing) · [📖 マニュアル](https://finceptterminal.ai/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
 
 https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
 **Fincept Terminal** は金融リサーチのためのネイティブ C++20 デスクトップ・ターミナルです。UI は Qt6、分析は組み込み Python 3.11、単一バイナリで動作し、Electron は使用しません。オープンソースの研究プロジェクトであり、クローズドな有料金融ターミナルに代わる無料の選択肢です。
 
-共通のデータコア上に 2 つのエディションがあります。**[Enterprise](https://fincept.in/enterprise)** はチームが日々開発しているプライベート（クローズドソース）ビルドで、ファンド、ファミリーオフィス、リサーチデスク向けです。**このリポジトリ**は無償の AGPL-3.0 版で、学習・個人利用・学術研究向けに月 1 回リリースされます。
+共通のデータコア上に 2 つのエディションがあります。**[Enterprise](https://finceptterminal.ai/enterprise)** はチームが日々開発しているプライベート（クローズドソース）ビルドで、ファンド、ファミリーオフィス、リサーチデスク向けです。**このリポジトリ**は無償の AGPL-3.0 版で、学習・個人利用・学術研究向けに月 1 回リリースされます。
 
 学生・趣味・研究者ならオープン版を。企業である場合、あるいはターミナルが収益の手段である場合は Enterprise を選んでください。AGPL のコピーレフトが適用されず、オープン版の実質的なコストは自前のデータ費と LLM 費（トークン単位・上限なしで課金）だからです。
 
@@ -51,13 +51,13 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | **取引** | ペーパートレード + 証券会社経由のライブ取引 | マネージド・ライブルーティング、執行分析、優先 SLA |
 | **統制** | — | SSO/SAML、監査ログ、RBAC、SLA に基づくサポート |
 
-[**Enterprise を見る →**](https://fincept.in/enterprise) · [詳細比較](https://fincept.in/comparison) · [料金](https://fincept.in/pricing) · [FAQ](https://fincept.in/faq)
+[**Enterprise を見る →**](https://finceptterminal.ai/enterprise) · [詳細比較](https://finceptterminal.ai/comparison) · [料金](https://finceptterminal.ai/pricing) · [FAQ](https://finceptterminal.ai/faq)
 
 ---
 
 ## Enterprise
 
-6 つのデスクにまたがる 41 モジュール — エージェンティック・リサーチ、クオンツラボとバックテスト、詳細なファンダメンタル分析、マーケットと執行、マクロとグローバル・インテリジェンス、そして自分専用のワークスペース。すべて [700 ページのマニュアル](https://fincept.in/manual)に収録されています。
+6 つのデスクにまたがる 41 モジュール — エージェンティック・リサーチ、クオンツラボとバックテスト、詳細なファンダメンタル分析、マーケットと執行、マクロとグローバル・インテリジェンス、そして自分専用のワークスペース。すべて [700 ページのマニュアル](https://finceptterminal.ai/manual)に収録されています。
 
 | | **Exclusive** | **Exclusive+** | **Exclusive Pro** ★ |
 |---|---|---|---|
@@ -66,11 +66,11 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | ディープリサーチ + エージェントチーム | — | ✓ | ✓ |
 | ライブ取引 + アルゴ | — | — | ✓ |
 
-月次請求、年間契約なし、最低シート数なし — 年間で **1 ユーザーあたり 180〜540 ドル**、Bloomberg の 1 シート約 27,000 ドルに対しての価格です。四半期払いと大学向けの条件は[料金ページ](https://fincept.in/pricing)をご覧ください。個別交渉価格も、別売りの商用ライセンスもありません。
+月次請求、年間契約なし、最低シート数なし — 年間で **1 ユーザーあたり 180〜540 ドル**、Bloomberg の 1 シート約 27,000 ドルに対しての価格です。四半期払いと大学向けの条件は[料金ページ](https://finceptterminal.ai/pricing)をご覧ください。個別交渉価格も、別売りの商用ライセンスもありません。
 
 Enterprise には専用アカウントが必要です。無償の Fincept アカウントではログインできません。
 
-[**アカウント作成**](https://fincept.in/enterprise/signup) · [**デモを予約**](https://calendly.com/nikultilak/fincept-terminal-demo)
+[**アカウント作成**](https://finceptterminal.ai/enterprise/signup) · [**デモを予約**](https://calendly.com/nikultilak/fincept-terminal-demo)
 
 ---
 
@@ -80,7 +80,7 @@ Enterprise には専用アカウントが必要です。無償の Fincept アカ
 
 **ソースからのビルド** — Linux/macOS: `git clone … && ./setup.sh`。Windows、手動ビルド、固定されたツールチェーン（**CMake 3.27.7 · Ninja 1.11.1 · Qt 6.8.3 · Python 3.11.9**）、トラブルシューティングは **[docs/GETTING_STARTED.md](../GETTING_STARTED.md)** を参照してください。バージョンは固定です。これより新しい／古いものはサポートされません。
 
-> Enterprise ビルドをお探しですか。Windows、macOS、Linux 向けの署名済みインストーラーが Enterprise ログインの内側にあります — [こちらから入手](https://fincept.in/enterprise)。
+> Enterprise ビルドをお探しですか。Windows、macOS、Linux 向けの署名済みインストーラーが Enterprise ログインの内側にあります — [こちらから入手](https://finceptterminal.ai/enterprise)。
 
 ---
 
@@ -134,13 +134,13 @@ Enterprise には専用アカウントが必要です。無償の Fincept アカ
 
 **AGPL-3.0-or-later** — 全文は [LICENSE](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE) にあります。
 
-個人利用、学習、学術研究には無償です。AGPL-3.0 は**寛容型ではなく、強いコピーレフト**です。改変したビルドを配布する場合、あるいは他者がアクセスするサービスとして稼働させる場合、改変内容を同じライセンスで公開しなければなりません。多くの法務部門にとって議論はこの一点で決着します。だからこそ企業は、プロプライエタリで管理すべきコピーレフト義務のない **[Enterprise](https://fincept.in/enterprise)** を選びます。配布を伴わない個人利用には義務は生じません。
+個人利用、学習、学術研究には無償です。AGPL-3.0 は**寛容型ではなく、強いコピーレフト**です。改変したビルドを配布する場合、あるいは他者がアクセスするサービスとして稼働させる場合、改変内容を同じライセンスで公開しなければなりません。多くの法務部門にとって議論はこの一点で決着します。だからこそ企業は、プロプライエタリで管理すべきコピーレフト義務のない **[Enterprise](https://finceptterminal.ai/enterprise)** を選びます。配布を伴わない個人利用には義務は生じません。
 
-Fincept は本リポジトリについて、個別の商用ライセンスや学術ライセンスの販売を終了しました。商用・法人・大学の用途は、上記の公開価格による **[Fincept Terminal Enterprise](https://fincept.in/enterprise)** が対応します。
+Fincept は本リポジトリについて、個別の商用ライセンスや学術ライセンスの販売を終了しました。商用・法人・大学の用途は、上記の公開価格による **[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise)** が対応します。
 
 **商標。** 「Fincept」「Fincept Terminal」および Fincept ロゴは Fincept Corporation の商標です。フォーク、派生物、リブランド製品、商用製品での使用には事前の書面による許可が必要です。
 
-お問い合わせ: [support@fincept.in](mailto:support@fincept.in) · [利用規約](https://fincept.in/terms) · [プライバシー](https://fincept.in/privacy)
+お問い合わせ: [support@fincept.in](mailto:support@fincept.in) · [利用規約](https://finceptterminal.ai/terms) · [プライバシー](https://finceptterminal.ai/privacy)
 
 © 2025–2026 Fincept Corporation. All rights reserved.
 

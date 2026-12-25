@@ -28,9 +28,9 @@ logger = logging.getLogger(__name__)
 #   POST /research/llm        {prompt,max_tokens} -> {"success","message","data": {"response": "...", ...}}
 # Auth is the X-API-Key header only; "Authorization: Bearer" is never accepted and every 401 counts
 # toward the server's per-IP auto-block, so a rejected key must stop the run, not be retried.
-_FINCEPT_LLM_URL    = "https://api.fincept.in/research/llm"
-_FINCEPT_LLM_ASYNC  = "https://api.fincept.in/research/llm/async"
-_FINCEPT_LLM_STATUS = "https://api.fincept.in/research/llm/status/"
+_FINCEPT_LLM_URL    = "https://api.finceptterminal.ai/research/llm"
+_FINCEPT_LLM_ASYNC  = "https://api.finceptterminal.ai/research/llm/async"
+_FINCEPT_LLM_STATUS = "https://api.finceptterminal.ai/research/llm/status/"
 _DEFAULT_TIMEOUT    = 120  # seconds, one HTTP exchange
 _TASK_TIMEOUT       = 300  # seconds, one async task (submit -> completed)
 _POLL_INTERVAL      = 3.0  # seconds; the endpoint asks for 3-5 s
@@ -38,7 +38,7 @@ _MIN_SUBMIT_GAP     = 1.2  # seconds; the server allows 1 LLM request/second per
 _RETRY_STATUSES     = (429, 502, 503, 504)
 
 # The prompt-loop fallback can only talk to the Fincept LLM. Any other provider's key must never be
-# sent to api.fincept.in.
+# sent to api.finceptterminal.ai.
 FINCEPT_PROVIDER = "fincept"
 
 

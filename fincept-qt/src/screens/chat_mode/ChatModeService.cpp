@@ -119,7 +119,7 @@ QString chat_svc_reply_error_text(int status, const QJsonObject& body, QNetworkR
                                     : server;
         case 402: {
             // {"message": {"error": "insufficient_credits" | "plan_expired", "message": "…",
-            //              "recharge": {"docs": "Visit https://fincept.in/pricing …"}}}
+            //              "recharge": {"docs": "Visit https://finceptterminal.ai/pricing …"}}}
             const QString what =
                 server.isEmpty() ? ChatModeService::tr("You do not have enough Fincept credits for this request.") : server;
             if (what.contains(QLatin1String("http")))

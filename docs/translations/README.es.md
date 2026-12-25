@@ -9,7 +9,7 @@
 > | **Exclusive+** | **30 $** /usuario/mes |
 > | **Exclusive Pro** ⭐ El más popular | **45 $** /usuario/mes |
 >
-> [![Obtener Enterprise →](https://img.shields.io/badge/Obtener_Enterprise_%E2%86%92-C06524?style=for-the-badge)](https://fincept.in/enterprise/signup) &nbsp; [![Comparar planes](https://img.shields.io/badge/Comparar_planes-1F2328?style=for-the-badge)](https://fincept.in/pricing)
+> [![Obtener Enterprise →](https://img.shields.io/badge/Obtener_Enterprise_%E2%86%92-C06524?style=for-the-badge)](https://finceptterminal.ai/enterprise/signup) &nbsp; [![Comparar planes](https://img.shields.io/badge/Comparar_planes-1F2328?style=for-the-badge)](https://finceptterminal.ai/pricing)
 >
 > <sub>Sin permanencia anual, cancela cuando quieras · Este repositorio de código abierto sigue siendo gratuito bajo AGPL-3.0</sub>
 
@@ -26,7 +26,7 @@
 
 Plataforma de inteligencia financiera de última generación, con analítica de nivel institucional, automatización con IA y conectividad de datos sin límites.
 
-[📥 Descargar](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://fincept.in/enterprise) · [💳 Precios](https://fincept.in/pricing) · [📖 Manual](https://fincept.in/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
+[📥 Descargar](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://finceptterminal.ai/enterprise) · [💳 Precios](https://finceptterminal.ai/pricing) · [📖 Manual](https://finceptterminal.ai/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
 
 https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
 **Fincept Terminal** es un terminal de escritorio nativo en C++20 para investigación financiera — interfaz Qt6, analítica con Python 3.11 embebido, un solo binario, sin Electron. Es un proyecto de investigación de código abierto y una alternativa gratuita a los terminales financieros cerrados y de pago.
 
-Dos ediciones funcionan sobre un mismo núcleo de datos. **[Enterprise](https://fincept.in/enterprise)** es la versión privada y de código cerrado en la que el equipo trabaja a diario, para fondos, family offices y mesas de análisis. **Este repositorio** es la edición libre AGPL-3.0 — aprendizaje, uso personal, investigación académica — con una versión al mes.
+Dos ediciones funcionan sobre un mismo núcleo de datos. **[Enterprise](https://finceptterminal.ai/enterprise)** es la versión privada y de código cerrado en la que el equipo trabaja a diario, para fondos, family offices y mesas de análisis. **Este repositorio** es la edición libre AGPL-3.0 — aprendizaje, uso personal, investigación académica — con una versión al mes.
 
 Usa la edición abierta si eres estudiante, aficionado o académico. Usa Enterprise si eres una firma, o si el terminal es tu medio de vida: el copyleft de AGPL no aplica, y el coste real de la edición abierta son tus propias facturas de datos y de LLM, cobradas por token y sin techo.
 
@@ -51,13 +51,13 @@ Usa la edición abierta si eres estudiante, aficionado o académico. Usa Enterpr
 | **Trading** | Papel + trading en vivo con tu bróker | Enrutamiento en vivo gestionado, analítica de ejecución, SLA prioritario |
 | **Controles** | — | SSO/SAML, registros de auditoría, RBAC, soporte con SLA |
 
-[**Ver Enterprise →**](https://fincept.in/enterprise) · [Comparativa completa](https://fincept.in/comparison) · [Precios](https://fincept.in/pricing) · [FAQ](https://fincept.in/faq)
+[**Ver Enterprise →**](https://finceptterminal.ai/enterprise) · [Comparativa completa](https://finceptterminal.ai/comparison) · [Precios](https://finceptterminal.ai/pricing) · [FAQ](https://finceptterminal.ai/faq)
 
 ---
 
 ## Enterprise
 
-41 módulos repartidos en seis mesas — investigación agéntica, quant lab y backtesting, análisis fundamental profundo, mercados y ejecución, macro e inteligencia global, y tu propio espacio de trabajo. Todo ello en un [manual de 700 páginas](https://fincept.in/manual).
+41 módulos repartidos en seis mesas — investigación agéntica, quant lab y backtesting, análisis fundamental profundo, mercados y ejecución, macro e inteligencia global, y tu propio espacio de trabajo. Todo ello en un [manual de 700 páginas](https://finceptterminal.ai/manual).
 
 | | **Exclusive** | **Exclusive+** | **Exclusive Pro** ★ |
 |---|---|---|---|
@@ -66,11 +66,11 @@ Usa la edición abierta si eres estudiante, aficionado o académico. Usa Enterpr
 | Deep research + equipos de agentes | — | ✓ | ✓ |
 | Trading en vivo + algos | — | — | ✓ |
 
-Facturación mensual, sin permanencia anual, sin mínimo de licencias — **180–540 $ por usuario y año**, frente a unos 27.000 $ de una licencia Bloomberg. Las condiciones trimestrales y para universidades están en la [página de precios](https://fincept.in/pricing). No hay precios negociados ni licencia comercial aparte.
+Facturación mensual, sin permanencia anual, sin mínimo de licencias — **180–540 $ por usuario y año**, frente a unos 27.000 $ de una licencia Bloomberg. Las condiciones trimestrales y para universidades están en la [página de precios](https://finceptterminal.ai/pricing). No hay precios negociados ni licencia comercial aparte.
 
 Enterprise necesita su propia cuenta — las cuentas gratuitas de Fincept no sirven para entrar.
 
-[**Crear cuenta**](https://fincept.in/enterprise/signup) · [**Reservar una demo**](https://calendly.com/nikultilak/fincept-terminal-demo)
+[**Crear cuenta**](https://finceptterminal.ai/enterprise/signup) · [**Reservar una demo**](https://calendly.com/nikultilak/fincept-terminal-demo)
 
 ---
 
@@ -80,7 +80,7 @@ Los instaladores para **Windows x64**, **Linux x64** (`.run` / `.deb` / `.rpm`) 
 
 **Compilar desde el código** — Linux/macOS: `git clone … && ./setup.sh`. Windows, compilaciones manuales, el conjunto de herramientas fijado (**CMake 3.27.7 · Ninja 1.11.1 · Qt 6.8.3 · Python 3.11.9**) y la resolución de problemas están en **[docs/GETTING_STARTED.md](../GETTING_STARTED.md)**. Las versiones están fijadas — otras no están soportadas.
 
-> ¿Buscas la compilación Enterprise? Tiene sus propios instaladores firmados para Windows, macOS y Linux, detrás de un inicio de sesión Enterprise — [consíguelos aquí](https://fincept.in/enterprise).
+> ¿Buscas la compilación Enterprise? Tiene sus propios instaladores firmados para Windows, macOS y Linux, detrás de un inicio de sesión Enterprise — [consíguelos aquí](https://finceptterminal.ai/enterprise).
 
 ---
 
@@ -134,13 +134,13 @@ Nuevos conectores de datos, agentes de IA, módulos de analítica, pantallas C++
 
 **AGPL-3.0-or-later** — texto completo en [LICENSE](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE).
 
-Gratis para uso personal, aprendizaje e investigación académica. AGPL-3.0 es **copyleft fuerte, no permisiva**: si distribuyes una compilación modificada, o la ejecutas como servicio al que acceden otras personas, debes publicar tus cambios bajo la misma licencia. Para la mayoría de los departamentos legales, ahí se acaba la discusión — y por eso las firmas eligen **[Enterprise](https://fincept.in/enterprise)**, que es propietaria y no arrastra obligaciones de copyleft. El uso personal, sin distribución, no conlleva ninguna obligación.
+Gratis para uso personal, aprendizaje e investigación académica. AGPL-3.0 es **copyleft fuerte, no permisiva**: si distribuyes una compilación modificada, o la ejecutas como servicio al que acceden otras personas, debes publicar tus cambios bajo la misma licencia. Para la mayoría de los departamentos legales, ahí se acaba la discusión — y por eso las firmas eligen **[Enterprise](https://finceptterminal.ai/enterprise)**, que es propietaria y no arrastra obligaciones de copyleft. El uso personal, sin distribución, no conlleva ninguna obligación.
 
-Fincept ya no vende una licencia comercial o académica aparte para este repositorio. Las necesidades comerciales, empresariales y universitarias se cubren con **[Fincept Terminal Enterprise](https://fincept.in/enterprise)** a los precios publicados arriba.
+Fincept ya no vende una licencia comercial o académica aparte para este repositorio. Las necesidades comerciales, empresariales y universitarias se cubren con **[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise)** a los precios publicados arriba.
 
 **Marcas.** «Fincept», «Fincept Terminal» y el logotipo de Fincept son marcas de Fincept Corporation. Su uso en cualquier producto bifurcado, derivado, renombrado o comercial requiere autorización previa por escrito.
 
-Consultas: [support@fincept.in](mailto:support@fincept.in) · [Términos](https://fincept.in/terms) · [Privacidad](https://fincept.in/privacy)
+Consultas: [support@fincept.in](mailto:support@fincept.in) · [Términos](https://finceptterminal.ai/terms) · [Privacidad](https://finceptterminal.ai/privacy)
 
 © 2025–2026 Fincept Corporation. Todos los derechos reservados.
 

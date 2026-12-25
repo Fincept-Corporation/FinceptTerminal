@@ -11,7 +11,7 @@ namespace fincept::auth {
 
 // Drives the server-side Google sign-in for the desktop app:
 //   1. bind a loopback listener on 127.0.0.1:<ephemeral port>
-//   2. open the browser to api.fincept.in/user/auth/google/start?desktop_cb=...
+//   2. open the browser to api.finceptterminal.ai/user/auth/google/start?desktop_cb=...
 //      (the API redirects to Google and does the token exchange server-side)
 //   5. catch the redirect GET /?code=<handoff_code>, reply with a small page
 //

@@ -12,7 +12,7 @@
 //     network or the server fails, so an outage shows yesterday's numbers clearly labelled instead of a
 //     blank panel.
 // Requests go through the shared HttpClient, which attaches the signed-in user's credentials to
-// same-host api.fincept.in calls — no key is baked into the binary.
+// same-host api.finceptterminal.ai calls — no key is baked into the binary.
 
 #include <QDateTime>
 #include <QJsonArray>

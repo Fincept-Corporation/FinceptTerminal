@@ -275,16 +275,16 @@ void ent_make_unfocusable(QPushButton* btn) {
 namespace enterprise {
 
 QString site_url() {
-    return QStringLiteral("https://fincept.in/enterprise");
+    return QStringLiteral("https://finceptterminal.ai/enterprise");
 }
 QString pricing_url() {
-    return QStringLiteral("https://fincept.in/pricing");
+    return QStringLiteral("https://finceptterminal.ai/pricing");
 }
 QString comparison_url() {
-    return QStringLiteral("https://fincept.in/comparison");
+    return QStringLiteral("https://finceptterminal.ai/comparison");
 }
 QString signup_url() {
-    return QStringLiteral("https://fincept.in/enterprise/signup");
+    return QStringLiteral("https://finceptterminal.ai/enterprise/signup");
 }
 QString meeting_url() {
     // The owner's existing scheduling page; its slug is set in Calendly.
@@ -306,8 +306,12 @@ QString url_with_ref(const QString& base, const QString& placement) {
     if (placement.trimmed().isEmpty())
         return base;
     QUrl url(base);
+    // Fincept's own pages only: its domain, and the one it had until 2026-12.
     const QString host = url.host().toLower();
-    if (!url.isValid() || (host != QLatin1String("fincept.in") && !host.endsWith(QLatin1String(".fincept.in"))))
+    const auto below = [&host](QLatin1String domain) {
+        return host == domain || host.endsWith(QLatin1Char('.') + QString(domain));
+    };
+    if (!url.isValid() || !(below(QLatin1String("finceptterminal.ai")) || below(QLatin1String("fincept.in"))))
         return base;
     QUrlQuery query(url);
     query.removeAllQueryItems(QStringLiteral("ref"));
@@ -623,10 +627,10 @@ void UpgradeDialog::retranslateUi() {
 
     if (pricing_label_) {
         const QString url = enterprise::url_with_ref(enterprise::pricing_url(), placement_);
-        pricing_label_->setText(tr("Plans for individuals and teams are published on fincept.in.") +
-                                QStringLiteral(" <a href=\"%1\" style=\"color:%2;text-decoration:none;\">%3</a>")
-                                    .arg(url.toHtmlEscaped(), QString(colors::AMBER()),
-                                         tr("See plans & pricing ↗").toHtmlEscaped()));
+        pricing_label_->setText(
+            tr("Plans for individuals and teams are published on finceptterminal.ai.") +
+            QStringLiteral(" <a href=\"%1\" style=\"color:%2;text-decoration:none;\">%3</a>")
+                .arg(url.toHtmlEscaped(), QString(colors::AMBER()), tr("See plans & pricing ↗").toHtmlEscaped()));
     }
     if (oss_note_label_)
         oss_note_label_->setText(tr("This open-source edition stays free under AGPL-3.0. Enterprise is a separate "
@@ -1101,7 +1105,7 @@ void EnterpriseLockPromo::retranslateUi() {
     setAccessibleName(tr("Fincept Terminal Enterprise"));
     const QString meeting_tip = tr("Book a meeting to talk through custom requirements or a partnership");
     const QString meeting_name = tr("Discuss custom requirements: book a meeting (opens in your browser)");
-    const QString primary_tip = tr("Open fincept.in/enterprise in your browser");
+    const QString primary_tip = tr("Open finceptterminal.ai/enterprise in your browser");
     const QString primary_name = tr("See Fincept Terminal Enterprise (opens in your browser)");
 
     if (form_ == Form::Panel) {

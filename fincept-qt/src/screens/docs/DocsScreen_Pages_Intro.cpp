@@ -170,7 +170,7 @@ QWidget* DocsScreen::page_getting_started() {
                                         "or the command palette (Ctrl+Shift+P → \"plans\"). Your balance and "
                                         "payment history are under Profile → Billing.\n\n"
                                         "Firms and teams: Fincept Terminal Enterprise is the private edition — a "
-                                        "separate product with its own accounts (fincept.in/enterprise)."),
+                                        "separate product with its own accounts (finceptterminal.ai/enterprise)."),
                                      ui::colors::AMBER));
 
     vl->addWidget(

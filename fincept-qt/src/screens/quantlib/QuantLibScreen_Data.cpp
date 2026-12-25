@@ -15,7 +15,7 @@
 
 namespace fincept::screens {
 
-// Real API endpoint paths per module (from api.fincept.in OpenAPI spec).
+// Real API endpoint paths per module (from api.finceptterminal.ai OpenAPI spec).
 const QHash<QString, QStringList>& module_endpoints() {
     static const QHash<QString, QStringList> data = {
         {"core",
@@ -812,7 +812,7 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         {"stochastic/theory/girsanov/measure-change",
          R"({"paths":[[100,102,101,103],[100,99,101,100]],"times":[0,0.33,0.67,1.0],"mu":0.05,"r":0.02,"sigma":0.2})"},
         {"stochastic/theory/girsanov/risk-neutral-drift", R"({"mu":0.05,"r":0.02,"sigma":0.2})"},
-        // ── Generated from the live OpenAPI spec (api.fincept.in/openapi.json) ───────────
+        // ── Generated from the live OpenAPI spec (api.finceptterminal.ai/openapi.json) ───────────
         // Every body below validates against its request schema (required fields, types,
         // enums). Values are illustrative starting points: edit them to your own inputs.
         // curves

@@ -55,11 +55,11 @@ void AppConfig::remove(const QString& key) {
 }
 
 QString AppConfig::api_base_url() const {
-    return settings_.value("api/base_url", "https://api.fincept.in").toString();
+    return settings_.value("api/base_url", "https://api.finceptterminal.ai").toString();
 }
 
 QString AppConfig::cloud_base_url() const {
-    return settings_.value("api/cloud_base_url", "https://api.fincept.in/v1").toString();
+    return settings_.value("api/cloud_base_url", "https://api.finceptterminal.ai/v1").toString();
 }
 
 bool AppConfig::dark_mode() const {

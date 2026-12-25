@@ -9,7 +9,7 @@
 > | **Exclusive+** | **30 美元** /用户/月 |
 > | **Exclusive Pro** ⭐ 最受欢迎 | **45 美元** /用户/月 |
 >
-> [![获取 Enterprise →](https://img.shields.io/badge/%E8%8E%B7%E5%8F%96_Enterprise_%E2%86%92-C06524?style=for-the-badge)](https://fincept.in/enterprise/signup) &nbsp; [![比较方案](https://img.shields.io/badge/%E6%AF%94%E8%BE%83%E6%96%B9%E6%A1%88-1F2328?style=for-the-badge)](https://fincept.in/pricing)
+> [![获取 Enterprise →](https://img.shields.io/badge/%E8%8E%B7%E5%8F%96_Enterprise_%E2%86%92-C06524?style=for-the-badge)](https://finceptterminal.ai/enterprise/signup) &nbsp; [![比较方案](https://img.shields.io/badge/%E6%AF%94%E8%BE%83%E6%96%B9%E6%A1%88-1F2328?style=for-the-badge)](https://finceptterminal.ai/pricing)
 >
 > <sub>无年度绑定，随时取消 · 本开源仓库继续以 AGPL-3.0 免费提供</sub>
 
@@ -26,7 +26,7 @@
 
 面向机构级金融分析、AI 自动化与无限数据接入的前沿金融智能平台。
 
-[📥 下载](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://fincept.in/enterprise) · [💳 价格](https://fincept.in/pricing) · [📖 手册](https://fincept.in/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
+[📥 下载](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://finceptterminal.ai/enterprise) · [💳 价格](https://finceptterminal.ai/pricing) · [📖 手册](https://finceptterminal.ai/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
 
 https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
 **Fincept Terminal** 是一款用于金融研究的原生 C++20 桌面终端 —— Qt6 界面、内嵌 Python 3.11 分析引擎、单一二进制文件，不依赖 Electron。它是一个开源研究项目，也是封闭付费金融终端的免费替代方案。
 
-两个版本运行在同一数据内核之上。**[Enterprise](https://fincept.in/enterprise)** 是团队日常开发的私有闭源版本，面向基金、家族办公室和研究部门。**本仓库**是免费的 AGPL-3.0 版本 —— 学习、个人使用、学术研究 —— 每月发布一次。
+两个版本运行在同一数据内核之上。**[Enterprise](https://finceptterminal.ai/enterprise)** 是团队日常开发的私有闭源版本，面向基金、家族办公室和研究部门。**本仓库**是免费的 AGPL-3.0 版本 —— 学习、个人使用、学术研究 —— 每月发布一次。
 
 如果你是学生、爱好者或学术研究者，用开源版。如果你是机构，或者靠终端赚钱，用 Enterprise：AGPL 的传染性条款不适用，而开源版的真实成本是你自己的数据与 LLM 账单，按 token 计费且没有上限。
 
@@ -51,13 +51,13 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | **交易** | 模拟交易 + 通过你的券商实盘交易 | 托管实时路由、执行分析、优先 SLA |
 | **管控** | — | SSO/SAML、审计日志、RBAC、SLA 保障支持 |
 
-[**了解 Enterprise →**](https://fincept.in/enterprise) · [完整对比](https://fincept.in/comparison) · [价格](https://fincept.in/pricing) · [常见问题](https://fincept.in/faq)
+[**了解 Enterprise →**](https://finceptterminal.ai/enterprise) · [完整对比](https://finceptterminal.ai/comparison) · [价格](https://finceptterminal.ai/pricing) · [常见问题](https://finceptterminal.ai/faq)
 
 ---
 
 ## Enterprise
 
-六大业务台、41 个模块 —— 智能体研究、量化实验室与回测、深度基本面研究、市场与执行、宏观与全球情报，以及你的专属工作区。全部收录于一本 [700 页手册](https://fincept.in/manual)。
+六大业务台、41 个模块 —— 智能体研究、量化实验室与回测、深度基本面研究、市场与执行、宏观与全球情报，以及你的专属工作区。全部收录于一本 [700 页手册](https://finceptterminal.ai/manual)。
 
 | | **Exclusive** | **Exclusive+** | **Exclusive Pro** ★ |
 |---|---|---|---|
@@ -66,11 +66,11 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | 深度研究 + 智能体团队 | — | ✓ | ✓ |
 | 实时交易 + 算法 | — | — | ✓ |
 
-按月付费、无年度绑定、无最低席位数 —— 折合**每用户每年 180–540 美元**，而一个彭博终端席位约为 27,000 美元。按季付费与高校条款见[价格页面](https://fincept.in/pricing)。没有议价报价，也没有单独出售的商业许可证。
+按月付费、无年度绑定、无最低席位数 —— 折合**每用户每年 180–540 美元**，而一个彭博终端席位约为 27,000 美元。按季付费与高校条款见[价格页面](https://finceptterminal.ai/pricing)。没有议价报价，也没有单独出售的商业许可证。
 
 Enterprise 需要独立账号 —— 免费 Fincept 账号无法登录。
 
-[**创建账号**](https://fincept.in/enterprise/signup) · [**预约演示**](https://calendly.com/nikultilak/fincept-terminal-demo)
+[**创建账号**](https://finceptterminal.ai/enterprise/signup) · [**预约演示**](https://calendly.com/nikultilak/fincept-terminal-demo)
 
 ---
 
@@ -80,7 +80,7 @@ Enterprise 需要独立账号 —— 免费 Fincept 账号无法登录。
 
 **从源码构建** —— Linux/macOS：`git clone … && ./setup.sh`。Windows、手动构建、锁定的工具链（**CMake 3.27.7 · Ninja 1.11.1 · Qt 6.8.3 · Python 3.11.9**）与故障排查见 **[docs/GETTING_STARTED.md](../GETTING_STARTED.md)**。版本已锁定，更新或更旧的版本均不受支持。
 
-> 在找 Enterprise 版本？它有面向 Windows、macOS 与 Linux 的独立签名安装包，需通过 Enterprise 账号登录获取 —— [在此获取](https://fincept.in/enterprise)。
+> 在找 Enterprise 版本？它有面向 Windows、macOS 与 Linux 的独立签名安装包，需通过 Enterprise 账号登录获取 —— [在此获取](https://finceptterminal.ai/enterprise)。
 
 ---
 
@@ -134,13 +134,13 @@ Enterprise 需要独立账号 —— 免费 Fincept 账号无法登录。
 
 **AGPL-3.0-or-later** —— 全文见 [LICENSE](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE)。
 
-个人使用、学习与学术研究免费。AGPL-3.0 是**强传染性许可证，而非宽松许可证**：如果你分发修改过的版本，或将其作为他人可访问的服务运行，就必须以相同许可证公开你的修改。对大多数法务团队而言，讨论到这一条就结束了 —— 这也是企业选择 **[Enterprise](https://fincept.in/enterprise)** 的原因：它是专有软件，没有任何 copyleft 义务需要处理。不涉及分发的个人使用则没有任何义务。
+个人使用、学习与学术研究免费。AGPL-3.0 是**强传染性许可证，而非宽松许可证**：如果你分发修改过的版本，或将其作为他人可访问的服务运行，就必须以相同许可证公开你的修改。对大多数法务团队而言，讨论到这一条就结束了 —— 这也是企业选择 **[Enterprise](https://finceptterminal.ai/enterprise)** 的原因：它是专有软件，没有任何 copyleft 义务需要处理。不涉及分发的个人使用则没有任何义务。
 
-对于本仓库，Fincept 不再出售单独的商业或学术许可证。商业、企业与高校需求由 **[Fincept Terminal Enterprise](https://fincept.in/enterprise)** 按上述公开价格提供。
+对于本仓库，Fincept 不再出售单独的商业或学术许可证。商业、企业与高校需求由 **[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise)** 按上述公开价格提供。
 
 **商标。** “Fincept”、“Fincept Terminal” 及 Fincept 标识均为 Fincept Corporation 的商标。在任何分叉、衍生、改名或商业产品中使用，均须事先获得书面许可。
 
-咨询：[support@fincept.in](mailto:support@fincept.in) · [服务条款](https://fincept.in/terms) · [隐私政策](https://fincept.in/privacy)
+咨询：[support@fincept.in](mailto:support@fincept.in) · [服务条款](https://finceptterminal.ai/terms) · [隐私政策](https://finceptterminal.ai/privacy)
 
 © 2025–2026 Fincept Corporation. 保留所有权利。
 

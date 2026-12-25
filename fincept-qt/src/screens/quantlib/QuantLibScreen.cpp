@@ -138,7 +138,7 @@ constexpr int kQlExamplesRevision = 6;
 // outcome of 0 = -inf; quadratic utility at its satiation point).
 // Rev 6: fields the LIVE API still requires (its request models predate the
 // overhaul ones the earlier revisions followed, which made them optional): each
-// of these bodies was a 422 on api.fincept.in. Quadrature n is a number again.
+// of these bodies was a 422 on api.finceptterminal.ai. Quadrature n is a number again.
 bool ql_example_revised_since(const QString& endpoint, int saved_revision) {
     static const QSet<QString> kQlRevisedInRev2 = {
         "analysis/fundamentals/profitability",
@@ -1279,7 +1279,7 @@ void QuantLibScreen::cancel_request() {
 
 // ── Data ────────────────────────────────────────────────────────────────────
 //
-// module_endpoints() (the real api.fincept.in endpoint paths) and
+// module_endpoints() (the real api.finceptterminal.ai endpoint paths) and
 // endpoint_examples() live in QuantLibScreen_Data.cpp; module_endpoints() is
 // forward-declared near build_modules() above.
 

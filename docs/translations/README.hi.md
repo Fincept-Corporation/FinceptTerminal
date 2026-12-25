@@ -9,7 +9,7 @@
 > | **Exclusive+** | **$30** /उपयोगकर्ता/माह |
 > | **Exclusive Pro** ⭐ सबसे लोकप्रिय | **$45** /उपयोगकर्ता/माह |
 >
-> [![Enterprise पाएं →](https://img.shields.io/badge/Enterprise_%E0%A4%AA%E0%A4%BE%E0%A4%8F%E0%A4%82_%E2%86%92-C06524?style=for-the-badge)](https://fincept.in/enterprise/signup) &nbsp; [![प्लान तुलना करें](https://img.shields.io/badge/%E0%A4%AA%E0%A5%8D%E0%A4%B2%E0%A4%BE%E0%A4%A8_%E0%A4%A4%E0%A5%81%E0%A4%B2%E0%A4%A8%E0%A4%BE_%E0%A4%95%E0%A4%B0%E0%A5%87%E0%A4%82-1F2328?style=for-the-badge)](https://fincept.in/pricing)
+> [![Enterprise पाएं →](https://img.shields.io/badge/Enterprise_%E0%A4%AA%E0%A4%BE%E0%A4%8F%E0%A4%82_%E2%86%92-C06524?style=for-the-badge)](https://finceptterminal.ai/enterprise/signup) &nbsp; [![प्लान तुलना करें](https://img.shields.io/badge/%E0%A4%AA%E0%A5%8D%E0%A4%B2%E0%A4%BE%E0%A4%A8_%E0%A4%A4%E0%A5%81%E0%A4%B2%E0%A4%A8%E0%A4%BE_%E0%A4%95%E0%A4%B0%E0%A5%87%E0%A4%82-1F2328?style=for-the-badge)](https://finceptterminal.ai/pricing)
 >
 > <sub>कोई वार्षिक बंधन नहीं, कभी भी रद्द करें · यह ओपन-सोर्स रिपॉज़िटरी AGPL-3.0 के तहत मुफ़्त रहेगी</sub>
 
@@ -26,7 +26,7 @@
 
 संस्थागत स्तर के वित्तीय विश्लेषण, AI ऑटोमेशन और असीमित डेटा कनेक्टिविटी वाला अत्याधुनिक फाइनेंशियल इंटेलिजेंस प्लेटफ़ॉर्म।
 
-[📥 डाउनलोड](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://fincept.in/enterprise) · [💳 मूल्य](https://fincept.in/pricing) · [📖 मैनुअल](https://fincept.in/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
+[📥 डाउनलोड](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://finceptterminal.ai/enterprise) · [💳 मूल्य](https://finceptterminal.ai/pricing) · [📖 मैनुअल](https://finceptterminal.ai/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
 
 https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 
 **Fincept Terminal** वित्तीय शोध के लिए बना एक नेटिव C++20 डेस्कटॉप टर्मिनल है — Qt6 इंटरफ़ेस, एम्बेडेड Python 3.11 एनालिटिक्स, एक ही बाइनरी, कोई Electron नहीं। यह एक ओपन-सोर्स शोध परियोजना है और बंद, सशुल्क फ़ाइनेंस टर्मिनलों का एक मुफ़्त विकल्प है।
 
-एक ही डेटा कोर पर दो संस्करण चलते हैं। **[Enterprise](https://fincept.in/enterprise)** निजी, क्लोज़्ड-सोर्स बिल्ड है जिस पर टीम रोज़ाना काम करती है — फंड्स, फैमिली ऑफिस और रिसर्च डेस्क के लिए। **यह रिपॉज़िटरी** मुफ़्त AGPL-3.0 संस्करण है — सीखना, निजी उपयोग, शैक्षणिक शोध — जिसमें महीने में एक रिलीज़ आती है।
+एक ही डेटा कोर पर दो संस्करण चलते हैं। **[Enterprise](https://finceptterminal.ai/enterprise)** निजी, क्लोज़्ड-सोर्स बिल्ड है जिस पर टीम रोज़ाना काम करती है — फंड्स, फैमिली ऑफिस और रिसर्च डेस्क के लिए। **यह रिपॉज़िटरी** मुफ़्त AGPL-3.0 संस्करण है — सीखना, निजी उपयोग, शैक्षणिक शोध — जिसमें महीने में एक रिलीज़ आती है।
 
 ओपन बिल्ड चुनें यदि आप छात्र, शौकिया या शैक्षणिक क्षेत्र से हैं। Enterprise चुनें यदि आप कोई कंपनी हैं, या टर्मिनल से आपकी कमाई होती है: AGPL कॉपीलेफ्ट लागू नहीं होगा, और ओपन बिल्ड की असली लागत आपके अपने डेटा और LLM बिल हैं, जो प्रति टोकन और बिना किसी ऊपरी सीमा के लगते हैं।
 
@@ -51,13 +51,13 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | **ट्रेडिंग** | पेपर + अपने ब्रोकर से लाइव ट्रेडिंग | प्रबंधित लाइव रूटिंग, एग्ज़ीक्यूशन एनालिटिक्स, प्राथमिकता SLA |
 | **नियंत्रण** | — | SSO/SAML, ऑडिट लॉग, RBAC, SLA-समर्थित सहायता |
 
-[**Enterprise देखें →**](https://fincept.in/enterprise) · [पूरी तुलना](https://fincept.in/comparison) · [मूल्य](https://fincept.in/pricing) · [FAQ](https://fincept.in/faq)
+[**Enterprise देखें →**](https://finceptterminal.ai/enterprise) · [पूरी तुलना](https://finceptterminal.ai/comparison) · [मूल्य](https://finceptterminal.ai/pricing) · [FAQ](https://finceptterminal.ai/faq)
 
 ---
 
 ## Enterprise
 
-छह डेस्क में 41 मॉड्यूल — एजेंटिक रिसर्च, क्वांट लैब और बैकटेस्टिंग, गहन फंडामेंटल रिसर्च, मार्केट्स और एक्ज़ीक्यूशन, मैक्रो और ग्लोबल इंटेलिजेंस, तथा आपका अपना वर्कस्पेस। सब कुछ [700-पृष्ठ के मैनुअल](https://fincept.in/manual) में।
+छह डेस्क में 41 मॉड्यूल — एजेंटिक रिसर्च, क्वांट लैब और बैकटेस्टिंग, गहन फंडामेंटल रिसर्च, मार्केट्स और एक्ज़ीक्यूशन, मैक्रो और ग्लोबल इंटेलिजेंस, तथा आपका अपना वर्कस्पेस। सब कुछ [700-पृष्ठ के मैनुअल](https://finceptterminal.ai/manual) में।
 
 | | **Exclusive** | **Exclusive+** | **Exclusive Pro** ★ |
 |---|---|---|---|
@@ -66,11 +66,11 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | डीप रिसर्च + एजेंट टीम | — | ✓ | ✓ |
 | लाइव ब्रोकर ट्रेडिंग + एल्गो | — | — | ✓ |
 
-मासिक बिलिंग, कोई वार्षिक बंधन नहीं, कोई न्यूनतम सीट नहीं — **$180–$540 प्रति उपयोगकर्ता प्रति वर्ष**, जबकि एक Bloomberg सीट लगभग $27,000 की है। तिमाही और विश्वविद्यालय शर्तें [प्राइसिंग पेज](https://fincept.in/pricing) पर हैं। कोई मोल-भाव वाली कीमत नहीं, कोई अलग वाणिज्यिक लाइसेंस नहीं।
+मासिक बिलिंग, कोई वार्षिक बंधन नहीं, कोई न्यूनतम सीट नहीं — **$180–$540 प्रति उपयोगकर्ता प्रति वर्ष**, जबकि एक Bloomberg सीट लगभग $27,000 की है। तिमाही और विश्वविद्यालय शर्तें [प्राइसिंग पेज](https://finceptterminal.ai/pricing) पर हैं। कोई मोल-भाव वाली कीमत नहीं, कोई अलग वाणिज्यिक लाइसेंस नहीं।
 
 Enterprise के लिए अलग खाता चाहिए — मुफ़्त Fincept लॉगिन वहाँ काम नहीं करते।
 
-[**खाता बनाएँ**](https://fincept.in/enterprise/signup) · [**डेमो बुक करें**](https://calendly.com/nikultilak/fincept-terminal-demo)
+[**खाता बनाएँ**](https://finceptterminal.ai/enterprise/signup) · [**डेमो बुक करें**](https://calendly.com/nikultilak/fincept-terminal-demo)
 
 ---
 
@@ -80,7 +80,7 @@ Enterprise के लिए अलग खाता चाहिए — मुफ
 
 **सोर्स से बिल्ड करें** — Linux/macOS: `git clone … && ./setup.sh`। Windows, मैनुअल बिल्ड, पिन किया गया टूलचेन (**CMake 3.27.7 · Ninja 1.11.1 · Qt 6.8.3 · Python 3.11.9**) और समस्या-निवारण **[docs/GETTING_STARTED.md](../GETTING_STARTED.md)** में हैं। संस्करण पिन किए गए हैं — नए या पुराने समर्थित नहीं हैं।
 
-> Enterprise बिल्ड चाहिए? उसके अपने साइन किए हुए इंस्टॉलर Windows, macOS और Linux के लिए Enterprise लॉगिन के पीछे हैं — [यहाँ से लें](https://fincept.in/enterprise)।
+> Enterprise बिल्ड चाहिए? उसके अपने साइन किए हुए इंस्टॉलर Windows, macOS और Linux के लिए Enterprise लॉगिन के पीछे हैं — [यहाँ से लें](https://finceptterminal.ai/enterprise)।
 
 ---
 
@@ -134,13 +134,13 @@ Enterprise के लिए अलग खाता चाहिए — मुफ
 
 **AGPL-3.0-or-later** — पूरा पाठ [LICENSE](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE) में।
 
-निजी उपयोग, सीखने और शैक्षणिक शोध के लिए मुफ़्त। AGPL-3.0 **मज़बूत कॉपीलेफ्ट है, परमिसिव नहीं**: संशोधित बिल्ड वितरित करने पर, या उसे ऐसी सेवा के रूप में चलाने पर जिस तक दूसरे पहुँचते हों, आपको अपने बदलाव उसी लाइसेंस के तहत प्रकाशित करने होंगे। ज़्यादातर कानूनी टीमों के लिए बहस यहीं खत्म हो जाती है — इसीलिए कंपनियाँ **[Enterprise](https://fincept.in/enterprise)** लेती हैं, जो प्रोप्राइटरी है और जिसमें कोई कॉपीलेफ्ट दायित्व नहीं है। निजी, बिना वितरण वाले उपयोग पर कोई दायित्व नहीं है।
+निजी उपयोग, सीखने और शैक्षणिक शोध के लिए मुफ़्त। AGPL-3.0 **मज़बूत कॉपीलेफ्ट है, परमिसिव नहीं**: संशोधित बिल्ड वितरित करने पर, या उसे ऐसी सेवा के रूप में चलाने पर जिस तक दूसरे पहुँचते हों, आपको अपने बदलाव उसी लाइसेंस के तहत प्रकाशित करने होंगे। ज़्यादातर कानूनी टीमों के लिए बहस यहीं खत्म हो जाती है — इसीलिए कंपनियाँ **[Enterprise](https://finceptterminal.ai/enterprise)** लेती हैं, जो प्रोप्राइटरी है और जिसमें कोई कॉपीलेफ्ट दायित्व नहीं है। निजी, बिना वितरण वाले उपयोग पर कोई दायित्व नहीं है।
 
-Fincept इस रिपॉज़िटरी के लिए अब अलग वाणिज्यिक या शैक्षणिक लाइसेंस नहीं बेचता। वाणिज्यिक, संस्थागत और विश्वविद्यालयीय ज़रूरतें ऊपर दिए गए प्रकाशित मूल्यों पर **[Fincept Terminal Enterprise](https://fincept.in/enterprise)** से पूरी होती हैं।
+Fincept इस रिपॉज़िटरी के लिए अब अलग वाणिज्यिक या शैक्षणिक लाइसेंस नहीं बेचता। वाणिज्यिक, संस्थागत और विश्वविद्यालयीय ज़रूरतें ऊपर दिए गए प्रकाशित मूल्यों पर **[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise)** से पूरी होती हैं।
 
 **ट्रेडमार्क।** "Fincept", "Fincept Terminal" और Fincept लोगो, Fincept Corporation के ट्रेडमार्क हैं। किसी भी फोर्क, व्युत्पन्न, रीब्रांडेड या वाणिज्यिक उत्पाद में इनके उपयोग हेतु पूर्व लिखित अनुमति आवश्यक है।
 
-प्रश्न: [support@fincept.in](mailto:support@fincept.in) · [शर्तें](https://fincept.in/terms) · [गोपनीयता](https://fincept.in/privacy)
+प्रश्न: [support@fincept.in](mailto:support@fincept.in) · [शर्तें](https://finceptterminal.ai/terms) · [गोपनीयता](https://finceptterminal.ai/privacy)
 
 © 2025–2026 Fincept Corporation. सर्वाधिकार सुरक्षित।
 

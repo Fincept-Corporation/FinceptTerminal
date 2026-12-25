@@ -42,6 +42,8 @@ class TestLogRedact : public QObject {
         // A third-party path can be the credential (webhooks, bot tokens): stricter than before.
         QCOMPARE(redact_url(QStringLiteral("https://user:pw@api.example.com:8443/v1/quotes?apikey=SECRET#frag")),
                  QStringLiteral("https://api.example.com:8443/<redacted>"));
+        QCOMPARE(redact_url(QStringLiteral("https://api.finceptterminal.ai/market/quote?apikey=k")),
+                 QStringLiteral("https://api.finceptterminal.ai/market/quote?<redacted>"));
         QCOMPARE(redact_url(QStringLiteral("https://api.fincept.in/market/quote?apikey=k")),
                  QStringLiteral("https://api.fincept.in/market/quote?<redacted>"));
         QCOMPARE(redact_url(QStringLiteral("http://example.com")), QStringLiteral("http://example.com"));

@@ -1,5 +1,5 @@
 // src/screens/economics/panels/FinceptMacroPanel.h
-// Fincept Macro — Fincept's own macro API (api.fincept.in /macro/*), billed in Fincept credits:
+// Fincept Macro — Fincept's own macro API (api.finceptterminal.ai /macro/*), billed in Fincept credits:
 //   WorldGovernmentBonds snapshots: central-bank rates, sovereign CDS, 10Y yields & spreads, credit
 //   ratings, inverted curves, yield forecasts, per-country bond summary;
 //   the upcoming macro-event calendar; CEIC time series (explorer) and the CEIC indicator catalogue.

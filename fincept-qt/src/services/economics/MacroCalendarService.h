@@ -1,6 +1,6 @@
 #pragma once
 // MacroCalendarService — DataHub producer for the upcoming macro/economic
-// events feed served by Fincept's API (`api.fincept.in/macro/upcoming-events`).
+// events feed served by Fincept's API (`api.finceptterminal.ai/macro/upcoming-events`).
 //
 // Topic: `econ:fincept:upcoming_events`. Payload: `QJsonArray` (the events
 // array as returned by the API). One topic, one producer, one HTTP fetch

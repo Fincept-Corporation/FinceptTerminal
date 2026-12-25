@@ -430,7 +430,7 @@ struct LoggerRedactRoots {
     bool app_explicit = false;
     QString home;
     bool home_known = false;
-    QStringList first_party{QStringLiteral("api.fincept.in")};
+    QStringList first_party{QStringLiteral("api.finceptterminal.ai"), QStringLiteral("api.fincept.in")};
 };
 
 LoggerRedactRoots& logger_roots() {

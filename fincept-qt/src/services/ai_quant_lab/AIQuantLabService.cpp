@@ -733,7 +733,7 @@ void AIQuantLabService::run_deep_agent(const QJsonObject& params) {
     // profile's stored key is usually empty for this provider (it inherits),
     // and the script then refused to run ("No Fincept API key"). Only this
     // provider gets the account key; any other provider keeps its own (the
-    // script never sends a non-Fincept key to api.fincept.in). Signed out: the
+    // script never sends a non-Fincept key to api.finceptterminal.ai). Signed out: the
     // profile's key, if it holds one, is all there is.
     if (llm.value(QStringLiteral("llm_provider")).toString().trimmed().compare(QLatin1String("fincept"),
                                                                                Qt::CaseInsensitive) == 0) {
