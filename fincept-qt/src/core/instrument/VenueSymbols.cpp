@@ -445,6 +445,7 @@ const VsCryptoSpec kVsCryptos[] = {
     {"KAS", "KAS", "Kaspa", true, "KASPA"},
     {"FET", "FET", "Artificial Superintelligence Alliance", true, "FETCH AI"},
     {"CRO", "CRO", "Cronos", true, "CRONOS"},
+    {"XNO", "XNO", "Nano", true, ""},
 };
 
 // ISO 4217 active codes, plus CNH (offshore yuan, quoted by Yahoo as CNH=X).
