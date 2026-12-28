@@ -1220,6 +1220,19 @@ fincept_add_test(tst_equity_financials_analytics
 fincept_add_test(tst_tickerall_symbols
     tst_tickerall_symbols.cpp)
 
+# src/services/workflow/ExpressionEngine.{h,cpp} — lexer + recursive-descent AST
+# parser/evaluator supporting ( ), !, + - * /, free function calls backed by
+# Extensions, comparisons, && / ||, templates, and legacy path syntax.
+fincept_add_test(tst_expression_engine
+    tst_expression_engine.cpp
+    "${PROJECT_SOURCE_DIR}/src/services/workflow/ExpressionEngine.cpp"
+    "${PROJECT_SOURCE_DIR}/src/services/workflow/Extensions.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.h"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/CurrencyTable.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/NumberFormat.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/DateFormat.cpp")
+
 # One target that builds every suite and nothing of the app:
 #   cmake --build <build> --target fincept_unit_tests && ctest --test-dir <build>
 # (CI uses this, so a new suite is picked up without touching the workflow.)
