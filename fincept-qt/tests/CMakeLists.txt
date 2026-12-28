@@ -1229,6 +1229,17 @@ fincept_add_test(tst_hyperliquid_signer
     "${PROJECT_SOURCE_DIR}/src/trading/exchanges/hyperliquid/Keccak256.cpp")
 target_link_libraries(tst_hyperliquid_signer PRIVATE OpenSSL::Crypto)
 
+# src/services/portfolio/PortfolioValuation.{h,cpp} — multi-currency cost FX basis
+fincept_add_test(tst_portfolio_valuation
+    tst_portfolio_valuation.cpp
+    "${PROJECT_SOURCE_DIR}/src/services/portfolio/PortfolioValuation.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/market/InstrumentCurrency.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/market/MarketSessions.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.h"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui/formatting/CurrencyTable.cpp")
+
 # One target that builds every suite and nothing of the app:
 #   cmake --build <build> --target fincept_unit_tests && ctest --test-dir <build>
 # (CI uses this, so a new suite is picked up without touching the workflow.)

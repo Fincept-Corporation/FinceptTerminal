@@ -144,7 +144,10 @@ PortfolioSummary value_portfolio(const ValuationInputs& in) {
             for (const auto& l : lp->lots)
                 if (l.long_term)
                     h.long_term_quantity += l.quantity;
-            if (pvd::val_finite(lp->cost_base)) {
+            if (in.cost_fx_basis == CostFxBasis::CurrentSpot) {
+                h.cost_basis = h.fx_ok ? h.cost_basis_local * h.fx_rate : kAbsent;
+                h.cost_fx_historical = false;
+            } else if (pvd::val_finite(lp->cost_base)) {
                 h.cost_basis = lp->cost_base;
                 h.cost_fx_historical = true;
             } else {
@@ -178,7 +181,12 @@ PortfolioSummary value_portfolio(const ValuationInputs& in) {
             // FX part is 0, not unknown — otherwise one stored-average base holding left
             // the whole book's FX total unknown.
             const bool same_ccy = h.currency.compare(base, Qt::CaseInsensitive) == 0;
-            h.fx_pnl = (h.cost_fx_historical || same_ccy) ? h.cost_basis_local * h.fx_rate - h.cost_basis : kAbsent;
+            if (in.cost_fx_basis == CostFxBasis::CurrentSpot || same_ccy)
+                h.fx_pnl = 0.0;
+            else if (h.cost_fx_historical)
+                h.fx_pnl = h.cost_basis_local * h.fx_rate - h.cost_basis;
+            else
+                h.fx_pnl = kAbsent;
             h.day_change_value = a.quantity * (h.day_change / divisor) * h.fx_rate;
 
             ++valued;
