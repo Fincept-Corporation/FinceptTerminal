@@ -2,6 +2,7 @@
 
 #include "mcp/McpClient.h"
 
+#include "core/debug/BlockingGuard.h"
 #include "core/logging/Logger.h"
 #include "python/PythonSetupManager.h"
 
@@ -117,6 +118,7 @@ Result<void> McpClient::start() {
         process_,
         [this, command, args, &started_ok]() {
             process_->start(command, args);
+            fincept::debug::assert_not_main_thread("McpClient::start waitForStarted");
             started_ok = process_->waitForStarted(60000); // 60s for first-time uv downloads
         },
         Qt::BlockingQueuedConnection);
@@ -180,6 +182,7 @@ void McpClient::stop() {
                 if (process_->state() != QProcess::NotRunning) {
                     if (was_running)
                         process_->terminate();
+                    fincept::debug::assert_not_main_thread("McpClient::stop waitForFinished");
                     if (!process_->waitForFinished(2000)) {
                         process_->kill();
                         process_->waitForFinished(1000);
