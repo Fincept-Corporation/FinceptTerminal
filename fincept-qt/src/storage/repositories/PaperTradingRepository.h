@@ -76,6 +76,25 @@ class PaperTradingRepository : public BaseRepository<trading::PtPortfolio> {
     // ── Stats ────────────────────────────────────────────────────────────────
     Result<trading::PtStats> get_stats(const QString& portfolio_id);
 
+    // ── GTT Orders (v068) ────────────────────────────────────────────────────
+    struct PtGttRow {
+        QString portfolio_id;
+        trading::GttOrder order;
+        int triggered_leg_index = -1;
+        QString triggered_order_id;
+    };
+    Result<void> insert_gtt(const QString& portfolio_id, const trading::GttOrder& gtt);
+    Result<PtGttRow> get_gtt(const QString& gtt_id);
+    Result<QVector<PtGttRow>> list_gtts(const QString& portfolio_id, const QString& status = {});
+    Result<QVector<PtGttRow>> list_active_gtts(const QString& portfolio_id, const QString& symbol = {});
+    Result<void> update_gtt(const QString& gtt_id, const QString& portfolio_id, const trading::GttOrder& gtt);
+    /// Atomic transition active -> triggered; true only for the winning caller.
+    Result<bool> claim_gtt_trigger(const QString& gtt_id, int leg_index, const QString& updated_at);
+    Result<void> set_gtt_triggered_order(const QString& gtt_id, const QString& order_id, const QString& updated_at);
+    Result<bool> cancel_gtt(const QString& gtt_id, const QString& portfolio_id, const QString& updated_at);
+    Result<void> cancel_all_gtts(const QString& portfolio_id, const QString& updated_at);
+    Result<void> delete_all_gtts(const QString& portfolio_id);
+
     // ── Row mappers (public for reuse) ───────────────────────────────────────
     static trading::PtPortfolio map_portfolio(QSqlQuery& q);
     static trading::PtOrder map_order(QSqlQuery& q);

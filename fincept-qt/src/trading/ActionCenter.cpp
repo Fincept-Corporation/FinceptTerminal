@@ -2,7 +2,6 @@
 #include "trading/ActionCenter.h"
 
 #include "algo_engine/AlgoEngine.h"
-
 #include "core/logging/Logger.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "storage/sqlite/Database.h"
@@ -10,6 +9,8 @@
 #include "trading/BrokerRegistry.h"
 #include "trading/OrderThreadPool.h"
 #include "trading/OrderValidator.h"
+#include "trading/PaperMarkService.h"
+#include "trading/PaperTrading.h"
 #include "trading/TradingEvents.h"
 #include "trading/UnifiedTrading.h"
 
@@ -769,21 +770,20 @@ QString ActionCenter::execute_pending(const PendingOrder& po, bool& ok, QString&
     }
 
     if (po.order_type == "placegttorder") {
-        // A GTT is a RESTING trigger at the broker — it must NEVER collapse
-        // into an immediate place_order (that fires the order right away).
-        // Route to the broker's native GTT API; when the account has no GTT
-        // path, fail loudly so the user is not misled into an instant fill.
+        // A GTT is a RESTING trigger — it must NEVER collapse into an immediate
+        // place_order. Route local paper accounts to pt_gtt_place and broker /
+        // native-paper accounts to the broker's native GTT API.
         auto account = AccountManager::instance().get_account(po.account_id);
         if (account.account_id.isEmpty()) {
             err = "Account not found: " + po.account_id;
             return {};
         }
-        if (account.trading_mode == "paper") {
-            err = "GTT not supported for paper accounts";
-            return {};
-        }
         auto* broker = BrokerRegistry::instance().get(account.broker_id);
-        if (!broker) {
+        const auto creds = AccountManager::instance().load_credentials(po.account_id);
+        const bool native_paper = (account.trading_mode == QLatin1String("paper")) && broker &&
+                                  !creds.api_key.isEmpty() && broker->is_paper_environment(creds);
+        const bool is_local_paper = (account.trading_mode == QLatin1String("paper")) && !native_paper;
+        if (!is_local_paper && !broker) {
             err = "Broker not found: " + account.broker_id;
             return {};
         }
@@ -798,7 +798,7 @@ QString ActionCenter::execute_pending(const PendingOrder& po, bool& ok, QString&
             err = "Validation failed: " + vr.errors.join("; ");
             return {};
         }
-        if (const auto gate = OrderValidator::pre_trade_risk(po.account_id, base, /*broker_routed=*/true);
+        if (const auto gate = OrderValidator::pre_trade_risk(po.account_id, base, /*broker_routed=*/!is_local_paper);
             !gate.valid) {
             err = "Risk check failed: " + gate.errors.join("; ");
             return {};
@@ -821,10 +821,7 @@ QString ActionCenter::execute_pending(const PendingOrder& po, bool& ok, QString&
         trig.product = base.product_type;
         gtt.triggers.append(trig);
 
-        const auto creds = AccountManager::instance().load_credentials(po.account_id);
-        // Brokers without a gtt_place override return the base-class
-        // "GTT not supported for this broker" — surfaced as a rejection.
-        const QList<LogField> gtt_fields{{"venue", account.broker_id},
+        const QList<LogField> gtt_fields{{"venue", is_local_paper ? QStringLiteral("paper") : account.broker_id},
                                          {"account", log_mask(po.account_id)},
                                          {"mode", account.trading_mode},
                                          {"symbol", base.symbol},
@@ -835,8 +832,30 @@ QString ActionCenter::execute_pending(const PendingOrder& po, bool& ok, QString&
                                          {"trigger", base.stop_price},
                                          {"price", base.price},
                                          {"pending_id", po.id}};
-        LOG_AUDIT(kAcAudit, logf("Order submitted", gtt_fields));
-        const GttPlaceResponse resp = broker->gtt_place(creds, gtt);
+        GttPlaceResponse resp;
+        if (is_local_paper) {
+            if (account.paper_portfolio_id.isEmpty()) {
+                err = "No paper portfolio for this account";
+                return {};
+            }
+            QString fx_reason;
+            if (!PaperMarkService::prepare_symbol_fx(account.paper_portfolio_id, gtt.symbol, gtt.exchange,
+                                                     &fx_reason)) {
+                err = fx_reason;
+                return {};
+            }
+            LOG_AUDIT(kAcAudit, logf("Order submitted", gtt_fields));
+            resp = pt_gtt_place(account.paper_portfolio_id, gtt);
+            if (resp.success) {
+                QMetaObject::invokeMethod(&PaperMarkService::instance(), &PaperMarkService::resync,
+                                          Qt::QueuedConnection);
+            }
+        } else {
+            // Brokers without a gtt_place override return the base-class
+            // "GTT not supported for this broker" — surfaced as a rejection.
+            LOG_AUDIT(kAcAudit, logf("Order submitted", gtt_fields));
+            resp = broker->gtt_place(creds, gtt);
+        }
         {
             auto f = gtt_fields;
             if (resp.success)

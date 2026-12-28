@@ -4,6 +4,7 @@
 
 #include "core/agent/AgentActionScope.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "services/workflow/RiskManager.h"
 #include "storage/sqlite/Database.h"
@@ -24,7 +25,7 @@
 #include "trading/StrategyPortfolio.h"
 #include "trading/TradingEvents.h"
 #include "trading/brokers/BrokerClientOrderId.h"
-#include "core/market/MarketSessions.h"
+#include "trading/brokers/BrokerModifyFields.h"
 #include "ui/formatting/FormatSettings.h"
 #include "ui/formatting/NumberFormat.h"
 
@@ -1050,10 +1051,81 @@ UnifiedOrderResponse UnifiedTrading::modify_order(const QString& account_id, con
         return {false, "", "Account not found: " + account_id, ""};
 
     if (local_paper(account)) {
-        auto f = ut_modify_fields(order_id, modifications);
-        f.append(LogField("reason", "modify is not supported for paper orders"));
-        ut_audit_action("Order modify rejected", QStringLiteral("paper"), account_id, QStringLiteral("paper"), f);
-        return {false, "", "Modify not supported for paper orders", "paper"};
+        namespace mf = fincept::trading::modify_fields;
+
+        const auto reject_paper_modify = [&](const QString& reason, const QString& resp_msg) {
+            auto f = ut_modify_fields(order_id, modifications);
+            f.append(LogField("reason", reason));
+            ut_audit_action("Order modify rejected", QStringLiteral("paper"), account_id, QStringLiteral("paper"), f);
+            return UnifiedOrderResponse{false, order_id, resp_msg, QStringLiteral("paper")};
+        };
+
+        if (account.paper_portfolio_id.isEmpty())
+            return reject_paper_modify(QStringLiteral("no paper portfolio for this account"),
+                                       QStringLiteral("No paper portfolio for this account"));
+
+        // Scope modifies to this account's own paper portfolio.
+        bool owned = false;
+        PtOrder existing;
+        for (const auto& po : pt_get_orders(account.paper_portfolio_id)) {
+            if (po.id == order_id) {
+                existing = po;
+                owned = true;
+                break;
+            }
+        }
+        if (!owned)
+            return reject_paper_modify(QStringLiteral("order not found in this paper account"),
+                                       QStringLiteral("Paper order not found: ") + order_id);
+        if (existing.status != QLatin1String("pending"))
+            return reject_paper_modify(QStringLiteral("order is no longer resting"),
+                                       QStringLiteral("This order is no longer resting and cannot be modified"));
+
+        auto read_opt_number = [&](mf::KeySet keys, double* out) -> bool {
+            *out = 0.0;
+            const QJsonValue v = mf::first_present(modifications, keys);
+            if (v.isUndefined())
+                return true;
+            bool ok = false;
+            const double d = v.toVariant().toDouble(&ok);
+            if (!ok || !std::isfinite(d) || d < 0.0)
+                return false;
+            *out = d;
+            return true;
+        };
+
+        double new_qty = 0.0;
+        double new_price = 0.0;
+        double new_stop = 0.0;
+        if (!read_opt_number(mf::kQuantity, &new_qty) || !read_opt_number(mf::kPrice, &new_price) ||
+            !read_opt_number(mf::kTrigger, &new_stop)) {
+            return reject_paper_modify(QStringLiteral("invalid quantity or price"),
+                                       QStringLiteral("Invalid quantity or price"));
+        }
+        if (new_qty <= 0.0 && new_price <= 0.0 && new_stop <= 0.0) {
+            return reject_paper_modify(QStringLiteral("no quantity, price, or trigger modification provided"),
+                                       QStringLiteral("No quantity, price, or trigger modification provided"));
+        }
+
+        // Ensure cross-currency FX factor is ready before pt_modify_order cancels and re-places.
+        QString fx_reason;
+        if (!PaperMarkService::prepare_symbol_fx(account.paper_portfolio_id, existing.symbol, existing.exchange,
+                                                 &fx_reason)) {
+            return reject_paper_modify(fx_reason, fx_reason);
+        }
+
+        ut_audit_action("Order modify requested", QStringLiteral("paper"), account_id, QStringLiteral("paper"),
+                        ut_modify_fields(order_id, modifications));
+        try {
+            const PtOrder repl = pt_modify_order(order_id, new_qty, new_price, new_stop);
+            auto f = ut_modify_fields(order_id, modifications);
+            f.append(LogField("new_order_id", repl.id));
+            ut_audit_action("Order modified", QStringLiteral("paper"), account_id, QStringLiteral("paper"), f);
+            return {true, repl.id, QStringLiteral("Paper order modified"), QStringLiteral("paper")};
+        } catch (const std::exception& e) {
+            const QString reason = QString::fromUtf8(e.what());
+            return reject_paper_modify(reason, QStringLiteral("Modify failed: ") + reason);
+        }
     }
 
     const QString mode = broker_mode_tag(account);
