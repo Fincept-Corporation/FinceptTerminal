@@ -26,6 +26,8 @@
 #include <QSet>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace fincept::trading {
 
@@ -947,6 +949,107 @@ ApiResponse<OrderMargin> DhanBroker::get_order_margins(const BrokerCredentials& 
             m.leverage = notional / m.total;
     }
     return {true, m, "", ts};
+}
+
+static QVector<OptionChainEntry> slice_around_atm(const QVector<OptionChainEntry>& sorted, int strike_count,
+                                                  double spot) {
+    if (strike_count <= 0 || sorted.size() <= strike_count)
+        return sorted;
+
+    int atm_idx = -1;
+    if (spot > 0.0) {
+        double best_dist = std::numeric_limits<double>::max();
+        for (int i = 0; i < sorted.size(); ++i) {
+            const double dist = std::abs(sorted[i].strike_price - spot);
+            if (dist < best_dist) {
+                best_dist = dist;
+                atm_idx = i;
+            }
+        }
+    } else {
+        double best_diff = std::numeric_limits<double>::max();
+        for (int i = 0; i < sorted.size(); ++i) {
+            if (sorted[i].ce_quote.ltp > 0.0 && sorted[i].pe_quote.ltp > 0.0) {
+                const double diff = std::abs(sorted[i].ce_quote.ltp - sorted[i].pe_quote.ltp);
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    atm_idx = i;
+                }
+            }
+        }
+    }
+    if (atm_idx < 0)
+        atm_idx = static_cast<int>(sorted.size()) / 2;
+
+    int start = atm_idx - strike_count / 2;
+    if (start < 0)
+        start = 0;
+    if (start + strike_count > sorted.size())
+        start = static_cast<int>(sorted.size()) - strike_count;
+    return sorted.mid(start, strike_count);
+}
+
+ApiResponse<QVector<OptionChainEntry>> DhanBroker::get_option_chain(const BrokerCredentials& creds,
+                                                                    const QString& underlying, const QString& exchange,
+                                                                    const QString& expiry, int strike_count) {
+    bool is_num = false;
+    qint64 scrip_id = underlying.toLongLong(&is_num);
+    if (!is_num) {
+        if (auto tok = InstrumentService::instance().instrument_token(underlying, exchange, "dhan"))
+            scrip_id = *tok;
+    }
+    const QString seg = exchange.isEmpty() ? QStringLiteral("IDX_I") : exchange;
+    QJsonObject body{
+        {"UnderlyingScrip", scrip_id},
+        {"UnderlyingSeg", seg},
+        {"Expiry", expiry},
+    };
+    auto resp = BrokerHttp::instance().post_json(BASE + "/v2/optionchain", body, auth_headers(creds));
+    if (!resp.success)
+        return {false, std::nullopt, checked_error(resp, "Dhan option chain request failed")};
+
+    const QJsonObject data_obj = resp.json.value("data").toObject();
+    const double spot = data_obj.value("last_price").toDouble();
+    const QJsonObject oc = data_obj.value("oc").toObject();
+    auto parse_leg = [](const QJsonObject& leg, const QString& sym, BrokerQuote& q) {
+        if (leg.isEmpty())
+            return;
+        q.symbol = sym;
+        q.ltp = leg.value("last_price").toDouble();
+        q.volume = leg.value("volume").toDouble();
+        q.oi = static_cast<qint64>(leg.value("oi").toDouble());
+        q.bid = leg.value("top_bid_price").toDouble();
+        q.bid_size = leg.value("top_bid_quantity").toDouble();
+        q.ask = leg.value("top_ask_price").toDouble();
+        q.ask_size = leg.value("top_ask_quantity").toDouble();
+    };
+
+    QMap<double, OptionChainEntry> by_strike;
+    for (auto it = oc.constBegin(); it != oc.constEnd(); ++it) {
+        bool ok = false;
+        const double strike = it.key().toDouble(&ok);
+        if (!ok || strike <= 0)
+            continue;
+        const QJsonObject row = it.value().toObject();
+        auto& entry = by_strike[strike];
+        entry.strike_price = strike;
+        if (row.contains("ce")) {
+            entry.ce_symbol = QString("%1_%2_CE").arg(underlying).arg(strike, 0, 'f', 0);
+            parse_leg(row.value("ce").toObject(), entry.ce_symbol, entry.ce_quote);
+        }
+        if (row.contains("pe")) {
+            entry.pe_symbol = QString("%1_%2_PE").arg(underlying).arg(strike, 0, 'f', 0);
+            parse_leg(row.value("pe").toObject(), entry.pe_symbol, entry.pe_quote);
+        }
+    }
+
+    QVector<OptionChainEntry> out;
+    out.reserve(by_strike.size());
+    for (auto it = by_strike.cbegin(); it != by_strike.cend(); ++it)
+        out.append(it.value());
+
+    out = slice_around_atm(out, strike_count, spot);
+    return {true, out, ""};
 }
 
 } // namespace fincept::trading

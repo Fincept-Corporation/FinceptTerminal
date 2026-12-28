@@ -92,6 +92,9 @@ class FyersBroker : public IBroker {
 
     ApiResponse<MarketDepth> get_market_depth(const BrokerCredentials& creds, const QString& symbol,
                                               const QString& exchange) override;
+    ApiResponse<QVector<OptionChainEntry>> get_option_chain(const BrokerCredentials& creds, const QString& underlying,
+                                                            const QString& exchange, const QString& expiry,
+                                                            int strike_count = 0) override;
 
     // Market depth — GET /data/depth (5-level bid/ask)
     ApiResponse<QVector<BrokerQuote>> get_historical_quotes_single(const BrokerCredentials& creds,
