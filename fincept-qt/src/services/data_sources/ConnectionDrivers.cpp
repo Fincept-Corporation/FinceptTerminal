@@ -2,6 +2,7 @@
 
 #include "services/data_sources/ConnectionDrivers.h"
 
+#include "core/debug/BlockingGuard.h"
 #include "services/connectors/ConnectorCatalog.h"
 #include "services/connectors/ConnectorCredentialBridge.h"
 #include "services/connectors/ConnectorService.h"
@@ -1246,6 +1247,7 @@ class CdResp {
         for (const QByteArray& a : argv)
             out += "$" + QByteArray::number(a.size()) + "\r\n" + a + "\r\n";
         s_.write(out);
+        fincept::debug::assert_not_main_thread("CdResp::call waitForBytesWritten");
         if (!s_.waitForBytesWritten(timeout_)) {
             *ok = false;
             return QJsonValue();
@@ -1256,6 +1258,7 @@ class CdResp {
   private:
     bool fill(int need) {
         while (buf_.size() < need) {
+            fincept::debug::assert_not_main_thread("CdResp waitForReadyRead");
             if (cd_cancelled(cancel_) || !s_.waitForReadyRead(timeout_))
                 return false;
             buf_ += s_.readAll();
@@ -1270,6 +1273,7 @@ class CdResp {
                 buf_.remove(0, nl + 2);
                 return true;
             }
+            fincept::debug::assert_not_main_thread("CdResp waitForReadyRead");
             if (cd_cancelled(cancel_) || !s_.waitForReadyRead(timeout_))
                 return false;
             buf_ += s_.readAll();
@@ -1335,6 +1339,7 @@ SourceReply cd_run_redis(const SourceRequest& req, const CancelToken& cancel) {
     QElapsedTimer clock;
     clock.start();
     sock.connectToHost(host, quint16(port));
+    fincept::debug::assert_not_main_thread("Redis waitForConnected");
     if (!sock.waitForConnected(timeout))
         return cd_fail(ErrorCode::UpstreamDown, cd_tr("Could not connect to Redis at %1:%2 — %3").arg(host).arg(port).arg(sock.errorString()));
     CdResp resp(sock, timeout, cancel);
@@ -1470,17 +1475,20 @@ SourceReply cd_run_memcached(const SourceRequest& req, const CancelToken& cancel
     QElapsedTimer clock;
     clock.start();
     sock.connectToHost(host, quint16(port));
+    fincept::debug::assert_not_main_thread("Memcached waitForConnected");
     if (!sock.waitForConnected(10000))
         return cd_fail(ErrorCode::UpstreamDown, cd_tr("Could not connect to %1:%2 — %3").arg(host).arg(port).arg(sock.errorString()));
     const qint64 latency = clock.elapsed();
     sock.write("stats\r\n");
     QByteArray buf;
     while (!buf.contains("END\r\n") && !buf.startsWith("ERROR")) {
+        fincept::debug::assert_not_main_thread("Memcached waitForReadyRead");
         if (cd_cancelled(cancel) || !sock.waitForReadyRead(10000))
             return cd_fail(ErrorCode::UpstreamDown, cd_tr("The server did not answer \"stats\""));
         buf += sock.readAll();
     }
     sock.write("quit\r\n");
+    fincept::debug::assert_not_main_thread("Memcached waitForBytesWritten");
     sock.waitForBytesWritten(1000);
     DataTable t;
     t.columns = {QStringLiteral("stat"), QStringLiteral("value")};
