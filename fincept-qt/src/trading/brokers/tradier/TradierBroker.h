@@ -73,6 +73,9 @@ class TradierBroker : public IBroker {
 
     // --- Margin Calculator --- Tradier has no per-order margin API → fallback estimator.
     ApiResponse<OrderMargin> get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) override;
+    ApiResponse<QVector<OptionChainEntry>> get_option_chain(const BrokerCredentials& creds, const QString& underlying,
+                                                            const QString& exchange, const QString& expiry,
+                                                            int strike_count = 0) override;
 
   protected:
     QMap<QString, QString> auth_headers(const BrokerCredentials& creds) const override;

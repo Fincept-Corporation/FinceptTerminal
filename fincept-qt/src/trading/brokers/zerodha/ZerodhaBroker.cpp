@@ -12,12 +12,14 @@
 #include <QCryptographicHash>
 #include <QDate>
 #include <QDateTime>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QUrl>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace fincept::trading {
@@ -1043,6 +1045,200 @@ ApiResponse<MarketDepth> ZerodhaBroker::get_market_depth(const BrokerCredentials
     }
 
     return {true, md, "", ts};
+}
+
+static QVector<OptionChainEntry> slice_around_atm(const QVector<OptionChainEntry>& sorted, int strike_count,
+                                                  double spot) {
+    if (strike_count <= 0 || sorted.size() <= strike_count)
+        return sorted;
+
+    int atm_idx = -1;
+    if (spot > 0.0) {
+        double best_dist = std::numeric_limits<double>::max();
+        for (int i = 0; i < sorted.size(); ++i) {
+            const double dist = std::abs(sorted[i].strike_price - spot);
+            if (dist < best_dist) {
+                best_dist = dist;
+                atm_idx = i;
+            }
+        }
+    } else {
+        double best_diff = std::numeric_limits<double>::max();
+        for (int i = 0; i < sorted.size(); ++i) {
+            if (sorted[i].ce_quote.ltp > 0.0 && sorted[i].pe_quote.ltp > 0.0) {
+                const double diff = std::abs(sorted[i].ce_quote.ltp - sorted[i].pe_quote.ltp);
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    atm_idx = i;
+                }
+            }
+        }
+    }
+    if (atm_idx < 0)
+        atm_idx = static_cast<int>(sorted.size()) / 2;
+
+    int start = atm_idx - strike_count / 2;
+    if (start < 0)
+        start = 0;
+    if (start + strike_count > sorted.size())
+        start = static_cast<int>(sorted.size()) - strike_count;
+    return sorted.mid(start, strike_count);
+}
+
+static QString zerodha_spot_key(const QString& broker_id, const QString& underlying) {
+    auto& svc = InstrumentService::instance();
+    if (auto found = svc.find(underlying, QStringLiteral("NSE_INDEX"), broker_id)) {
+        const QString ex = found->brexchange.isEmpty() ? QStringLiteral("NSE") : found->brexchange;
+        const QString sym = found->brsymbol.isEmpty() ? found->symbol : found->brsymbol;
+        if (!sym.isEmpty())
+            return ex + QLatin1Char(':') + sym;
+    }
+    if (auto found = svc.find(underlying, QStringLiteral("NSE"), broker_id)) {
+        const QString ex = found->brexchange.isEmpty() ? QStringLiteral("NSE") : found->brexchange;
+        const QString sym = found->brsymbol.isEmpty() ? found->symbol : found->brsymbol;
+        if (!sym.isEmpty())
+            return ex + QLatin1Char(':') + sym;
+    }
+    if (underlying == QLatin1String("NIFTY"))
+        return QStringLiteral("NSE:NIFTY 50");
+    if (underlying == QLatin1String("BANKNIFTY"))
+        return QStringLiteral("NSE:NIFTY BANK");
+    if (underlying == QLatin1String("FINNIFTY"))
+        return QStringLiteral("NSE:NIFTY FIN SERVICE");
+    if (underlying == QLatin1String("MIDCPNIFTY"))
+        return QStringLiteral("NSE:NIFTY MID SELECT");
+    return QStringLiteral("NSE:") + underlying;
+}
+
+ApiResponse<QVector<OptionChainEntry>> ZerodhaBroker::get_option_chain(const BrokerCredentials& creds,
+                                                                       const QString& underlying,
+                                                                       const QString& exchange, const QString& expiry,
+                                                                       int strike_count) {
+    const QString ex = exchange.isEmpty() ? QStringLiteral("NFO") : exchange;
+    const QString broker_id = creds.broker_id.isEmpty() ? QStringLiteral("zerodha") : creds.broker_id;
+    const QVector<Instrument> instruments =
+        InstrumentService::instance().find_options_for_underlying(broker_id, underlying, expiry, ex);
+
+    QHash<QString, Instrument> contract_map;
+    QStringList request_keys;
+    QMap<double, bool> distinct_strikes;
+    QString fut_key;
+    for (const auto& inst : instruments) {
+        const QString inst_ex = inst.brexchange.isEmpty() ? ex : inst.brexchange;
+        const QString inst_sym = inst.brsymbol.isEmpty() ? inst.symbol : inst.brsymbol;
+        if (inst_sym.isEmpty())
+            continue;
+        const QString key = inst_ex + QLatin1Char(':') + inst_sym;
+        if (inst.instrument_type == InstrumentType::CE || inst.instrument_type == InstrumentType::PE) {
+            if (inst.strike <= 0.0)
+                continue;
+            if (!contract_map.contains(key)) {
+                contract_map.insert(key, inst);
+                request_keys.append(key);
+                distinct_strikes.insert(inst.strike, true);
+            }
+        } else if (inst.instrument_type == InstrumentType::FUT && fut_key.isEmpty()) {
+            fut_key = key;
+        }
+    }
+
+    if (request_keys.isEmpty()) {
+        return {false, std::nullopt,
+                QString("No Zerodha option contracts found for %1 %2 on %3").arg(underlying, expiry, ex)};
+    }
+
+    QString spot_key;
+    if (strike_count > 0 && distinct_strikes.size() > strike_count) {
+        spot_key = zerodha_spot_key(broker_id, underlying);
+        if (!fut_key.isEmpty())
+            request_keys.append(fut_key);
+        if (!spot_key.isEmpty() && spot_key != fut_key)
+            request_keys.append(spot_key);
+    }
+
+    double index_spot = 0.0;
+    double fut_spot = 0.0;
+    QMap<double, OptionChainEntry> by_strike;
+    constexpr int kBatchSize = 500;
+    for (int start = 0; start < request_keys.size(); start += kBatchSize) {
+        const int end = std::min<int>(start + kBatchSize, static_cast<int>(request_keys.size()));
+        QString query;
+        for (int i = start; i < end; ++i) {
+            if (!query.isEmpty())
+                query += QLatin1String("&i=");
+            query += QString::fromUtf8(QUrl::toPercentEncoding(request_keys[i], QByteArray(":")));
+        }
+
+        auto resp = BrokerHttp::instance().get(QString(base_url()) + "/quote?i=" + query, auth_headers(creds));
+        if (!resp.success || resp.json.value("status").toString() != "success")
+            return {false, std::nullopt, checked_error(resp, "Zerodha option chain quote request failed")};
+
+        const QJsonObject data = resp.json.value("data").toObject();
+        for (auto it = data.constBegin(); it != data.constEnd(); ++it) {
+            const QString full_sym = it.key();
+            const QJsonObject o = it.value().toObject();
+            if (!spot_key.isEmpty() && full_sym == spot_key) {
+                index_spot = o.value("last_price").toDouble();
+                continue;
+            }
+            if (!fut_key.isEmpty() && full_sym == fut_key) {
+                fut_spot = o.value("last_price").toDouble();
+                continue;
+            }
+
+            const auto inst_it = contract_map.constFind(full_sym);
+            if (inst_it == contract_map.constEnd())
+                continue;
+            const Instrument& inst = inst_it.value();
+            const QString sym = full_sym.contains(':') ? full_sym.section(':', 1) : full_sym;
+            const QJsonObject ohlc = o.value("ohlc").toObject();
+            const QJsonObject depth = o.value("depth").toObject();
+            const QJsonArray buy = depth.value("buy").toArray();
+            const QJsonArray sell = depth.value("sell").toArray();
+
+            BrokerQuote q;
+            q.symbol = sym;
+            q.ltp = o.value("last_price").toDouble();
+            q.open = ohlc.value("open").toDouble();
+            q.high = ohlc.value("high").toDouble();
+            q.low = ohlc.value("low").toDouble();
+            q.close = ohlc.value("close").toDouble();
+            q.volume = o.value("volume").toDouble();
+            q.oi = static_cast<qint64>(o.value("oi").toDouble());
+            if (!buy.isEmpty()) {
+                q.bid = buy.first().toObject().value("price").toDouble();
+                q.bid_size = buy.first().toObject().value("quantity").toDouble();
+            }
+            if (!sell.isEmpty()) {
+                q.ask = sell.first().toObject().value("price").toDouble();
+                q.ask_size = sell.first().toObject().value("quantity").toDouble();
+            }
+
+            auto& entry = by_strike[inst.strike];
+            entry.strike_price = inst.strike;
+            if (inst.instrument_type == InstrumentType::CE) {
+                entry.ce_symbol = sym;
+                entry.ce_quote = q;
+            } else {
+                entry.pe_symbol = sym;
+                entry.pe_quote = q;
+            }
+        }
+    }
+
+    QVector<OptionChainEntry> out;
+    out.reserve(by_strike.size());
+    for (auto it = by_strike.cbegin(); it != by_strike.cend(); ++it)
+        out.append(it.value());
+
+    if (out.isEmpty()) {
+        return {false, std::nullopt,
+                QString("Zerodha option chain returned no quotes for %1 %2 on %3").arg(underlying, expiry, ex)};
+    }
+
+    const double spot = index_spot > 0.0 ? index_spot : fut_spot;
+    out = slice_around_atm(out, strike_count, spot);
+    return {true, out, ""};
 }
 
 } // namespace fincept::trading
