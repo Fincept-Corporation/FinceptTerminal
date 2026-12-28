@@ -1240,6 +1240,20 @@ fincept_add_test(tst_portfolio_valuation
     "${PROJECT_SOURCE_DIR}/src/ui/formatting/FormatSettings.cpp"
     "${PROJECT_SOURCE_DIR}/src/ui/formatting/CurrencyTable.cpp")
 
+# BrokerHttp mock tests for Zerodha, Fyers, Upstox, Alpaca, Angel One, and Dhan
+fincept_add_test(tst_broker_adapters
+    tst_broker_adapters.cpp
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/BrokerHttp.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/zerodha/ZerodhaBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/instruments/InstrumentService.h"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/fyers/FyersBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/upstox/UpstoxBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/alpaca/AlpacaBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/angelone/AngelOneBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/trading/brokers/dhan/DhanBroker.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/logging/Logger.cpp")
+target_link_libraries(tst_broker_adapters PRIVATE Qt6::Network)
+
 # One target that builds every suite and nothing of the app:
 #   cmake --build <build> --target fincept_unit_tests && ctest --test-dir <build>
 # (CI uses this, so a new suite is picked up without touching the workflow.)
