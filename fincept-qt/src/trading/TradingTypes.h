@@ -905,6 +905,7 @@ struct MarketDepth {
     double ltp = 0;
     double volume = 0;
     double oi = 0;
+    bool top_of_book_only = false; // True when the broker only supplies best bid/ask, not Level 2 depth.
 };
 
 struct OptionChainEntry {

@@ -63,6 +63,8 @@ class KotakBroker : public IBroker {
     ApiResponse<BrokerFunds> get_funds(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerQuote>> get_quotes(const BrokerCredentials& creds,
                                                  const QVector<QString>& symbols) override;
+    ApiResponse<MarketDepth> get_market_depth(const BrokerCredentials& creds, const QString& symbol,
+                                              const QString& exchange) override;
     ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
                                                    const QString& resolution, const QString& from_date,
                                                    const QString& to_date) override;

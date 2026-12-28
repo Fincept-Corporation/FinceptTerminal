@@ -5,6 +5,8 @@
 #include "trading/brokers/angelone/AngelOneBroker.h"
 #include "trading/brokers/dhan/DhanBroker.h"
 #include "trading/brokers/fyers/FyersBroker.h"
+#include "trading/brokers/ibkr/IBKRBroker.h"
+#include "trading/brokers/kotak/KotakBroker.h"
 #include "trading/brokers/upstox/UpstoxBroker.h"
 #include "trading/brokers/zerodha/ZerodhaBroker.h"
 
@@ -19,6 +21,8 @@ using fincept::trading::BrokerHttp;
 using fincept::trading::BrokerHttpResponse;
 using fincept::trading::DhanBroker;
 using fincept::trading::FyersBroker;
+using fincept::trading::IBKRBroker;
+using fincept::trading::KotakBroker;
 using fincept::trading::OrderSide;
 using fincept::trading::OrderType;
 using fincept::trading::ProductType;
@@ -286,6 +290,78 @@ class TestBrokerAdapters : public QObject {
         const auto err_resp = broker.place_order(creds, make_order(QStringLiteral("SBIN-EQ"), QStringLiteral("NSE")));
         QVERIFY(!err_resp.success);
         QVERIFY(err_resp.error.contains(QStringLiteral("Insufficient"), Qt::CaseInsensitive));
+    }
+
+    void test_market_depth_kotak_ibkr_and_unsupported() {
+        MockGuard guard;
+
+        // 1. Kotak Neo multi-level depth
+        {
+            KotakBroker broker;
+            auto creds = make_creds(QStringLiteral("kotak"));
+            creds.access_token = QStringLiteral("tok:::sid:::https://gw.kotak.test:::acc");
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.raw_body = QStringLiteral(
+                    R"([{"ltp":"2500.5","last_volume":"12000","depth":{"buy":[{"price":"2500.0","quantity":"100","orders":"4"},{"price":"2499.5","quantity":"200","orders":"6"}],"sell":[{"price":"2501.0","quantity":"80","orders":"3"},{"price":"2501.5","quantity":"150","orders":"5"}]}}])");
+                return r;
+            });
+            auto res = broker.get_market_depth(creds, QStringLiteral("RELIANCE"), QStringLiteral("NSE"));
+            QVERIFY(res.success && res.data.has_value());
+            QVERIFY(!res.data->top_of_book_only);
+            QCOMPARE(res.data->ltp, 2500.5);
+            QCOMPARE(res.data->bids.size(), 2);
+            QCOMPARE(res.data->asks.size(), 2);
+            QCOMPARE(res.data->bids.first().price, 2500.0);
+            QCOMPARE(res.data->asks.first().quantity, 80);
+        }
+
+        // 2. IBKR snapshot (top-of-book only, not full Level 2)
+        {
+            IBKRBroker broker;
+            auto creds = make_creds(QStringLiteral("ibkr"));
+            BrokerHttp::instance().set_request_handler([](const QString&, const QString&, const QByteArray&,
+                                                          const QString&,
+                                                          const QMap<QString, QString>&) -> BrokerHttpResponse {
+                BrokerHttpResponse r;
+                r.success = true;
+                r.status_code = 200;
+                r.raw_body = QStringLiteral(
+                    R"([{"conid":265598,"31":"195.25","84":"195.20","88":"300","86":"195.30","85":"250","87":"500000"}])");
+                return r;
+            });
+            auto res = broker.get_market_depth(creds, QStringLiteral("NASDAQ:AAPL:265598"), QStringLiteral("NASDAQ"));
+            QVERIFY(res.success && res.data.has_value());
+            QVERIFY(res.data->top_of_book_only);
+            QCOMPARE(res.data->ltp, 195.25);
+            QCOMPARE(res.data->bids.size(), 1);
+            QCOMPARE(res.data->bids.first().price, 195.20);
+            QCOMPARE(res.data->bids.first().orders, 0);
+            QCOMPARE(res.data->asks.first().price, 195.30);
+            QCOMPARE(res.data->asks.first().orders, 0);
+        }
+
+        // 3. Unsupported broker keeps returning "not supported" without hitting HTTP
+        {
+            AlpacaBroker broker;
+            const auto creds = make_creds(QStringLiteral("alpaca"));
+            bool http_called = false;
+            BrokerHttp::instance().set_request_handler([&](const QString&, const QString&, const QByteArray&,
+                                                           const QString&,
+                                                           const QMap<QString, QString>&) -> BrokerHttpResponse {
+                http_called = true;
+                return {};
+            });
+            auto res = broker.get_market_depth(creds, QStringLiteral("AAPL"), QStringLiteral("NASDAQ"));
+            QVERIFY(!res.success);
+            QVERIFY(!res.data.has_value());
+            QVERIFY(!http_called);
+            QVERIFY(res.error.contains(QStringLiteral("not supported"), Qt::CaseInsensitive));
+        }
     }
 };
 
