@@ -3325,6 +3325,8 @@ jobs:
       startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
+      id-token: write      # the attestation: GitHub vouches for who is signing
+      attestations: write
 
     outputs:
       # Pass the tag so update-readme can use it
@@ -3369,6 +3371,18 @@ jobs:
 
       - name: List release assets
         run: find dist -type f | sort
+
+      # A signed statement for every installer: this workflow built exactly this file from this commit.
+      # No key of ours is involved; users check it with `gh attestation verify` (docs/CODE_SIGNING_POLICY.md).
+      # Before the release is created: if it fails, nothing is published and this job can simply run again.
+      - name: Attest where the installers come from
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/windows/**
+            dist/linux/**
+            dist/macos/**
+            dist/flatpak/**
 
       # ── Update manifest: updates.json + updates.json.sig ──────────────────
       # The in-app updater fetches releases/latest/download/updates.json and
@@ -3441,6 +3455,8 @@ jobs:
             - macOS 13+ (Apple Silicon)
 
             See the [README](https://github.com/Fincept-Corporation/FinceptTerminal#readme) for full installation instructions.
+
+            Check that a file was built from this repository: `gh attestation verify <file> --repo Fincept-Corporation/FinceptTerminal`
 
             [Code signing policy](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/docs/CODE_SIGNING_POLICY.md)
           files: |

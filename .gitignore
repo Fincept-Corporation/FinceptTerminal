@@ -196,5 +196,6 @@ fincept-qt/docs/CRYPTO_WALLET_CONNECT.md
 !README.md
 !**/README.md
 # Public pages that people find through search engines
+!docs/CODE_SIGNING_POLICY.md
 !docs/guides/*.md
 !docs/translations/README.*.md
