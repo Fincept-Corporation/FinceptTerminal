@@ -30,6 +30,9 @@ gnews==0.4.2
 akshare==1.20.36
 # BaoStock China A-share connector (baostock_data.py); pure Python, needs only pandas
 baostock==0.9.4
+# China, Hong Kong and US stocks (wmshare_data.py); pure Python. Exact version: it is released several
+# times a week. Its code was read before it was added; read the changes before raising it.
+wmshare==4.60.1
 # Legacy .xls reader behind pandas.read_excel for EIA's petroleum history files
 # (eia_data.py); so far installed only as a dependency of akshare
 xlrd==2.0.2

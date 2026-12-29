@@ -60,6 +60,6 @@ With Yahoo Finance, add the suffix of the exchange to the ticker:
 
 **May I publish this data?** Usually not. Each source has its own terms, and most free data is for personal use.
 
-**Where is the full list?** In the terminal under **Data Sources › Catalog**: 204 connectors, of which 145 need no key. See also [economic data](free-economic-data-api-fred-imf-world-bank.md), [China A-shares](china-a-share-data-akshare.md) and [alternative data](satellite-maritime-geopolitical-data.md).
+**Where is the full list?** In the terminal under **Data Sources › Catalog**: 205 connectors, of which 144 work without a key. See also [economic data](free-economic-data-api-fred-imf-world-bank.md), [China A-shares](china-a-share-data-akshare.md) and [alternative data](satellite-maritime-geopolitical-data.md).
 
 [Back to Fincept Terminal](../../README.md) · [Script reference](../../fincept-qt/scripts/README.md)

@@ -23,6 +23,7 @@ python akshare_data.py get_all_endpoints
 | **China macro: GDP, CPI, PPI, PMI, trade** | `akshare_economics_china.py`, `akshare_macro.py` |
 | **News and sentiment** | `akshare_news.py`, `akshare_alternative.py` |
 | **BaoStock daily bars** | `baostock_data.py` (install the `baostock` package first) |
+| **China, Hong Kong and US: statements, ready-made ratios, announcements, screener** | `wmshare_data.py` (works as a guest; your own WinMale keys raise the allowance) |
 
 ## Chinese exchanges
 

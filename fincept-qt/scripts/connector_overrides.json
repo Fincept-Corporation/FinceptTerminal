@@ -29,6 +29,8 @@
   "KAGGLE_USERNAME": "Kaggle username",
   "SENTINELHUB_CLIENT_ID": "Sentinel Hub client ID",
   "SENTINELHUB_CLIENT_SECRET": "Sentinel Hub client secret",
+  "WMSHARE_CLIENT_ID": "wmshare client ID",
+  "WMSHARE_CLIENT_SECRET": "wmshare client secret",
   "ESTAT_APP_ID": "e-Stat (Japan) application ID",
   "EODHD_API_KEY": "EODHD",
   "COINGECKO_API_KEY": "CoinGecko Pro",
@@ -2345,6 +2347,162 @@
       "variadic": true
      }
     ]
+   }
+  },
+  "wmshare_data.py": {
+   "category": "China & Asia",
+   "region": "Global",
+   "title": "wmshare (WinMale)",
+   "key_required": false,
+   "key_note": "Without keys every guest shares one small allowance; your own client ID and secret raise it.",
+   "docs_url": "https://open.winmale.com",
+   "desc": "wmshare: China A-share, Hong Kong and US stocks and ETFs: daily bars, financial statements, ready-made ratios, company announcements and a China A-share screener.",
+   "default_command": "quote",
+   "default_args": [
+    "600519"
+   ],
+   "ttl_sec": 300,
+   "commands": [
+    "quote",
+    "kline",
+    "financials",
+    "indicators",
+    "codes",
+    "announcements",
+    "screen",
+    "status"
+   ],
+   "params": {
+    "quote": [
+     {
+      "name": "symbol",
+      "required": true,
+      "default": null,
+      "kind": "symbol",
+      "help": "600519 or 600519.SS, 000001.SZ, 0700.HK, AAPL"
+     }
+    ],
+    "kline": [
+     {
+      "name": "symbol",
+      "required": true,
+      "default": null,
+      "kind": "symbol",
+      "help": "600519 or 600519.SS, 000001.SZ, 0700.HK, AAPL"
+     },
+     {
+      "name": "limit",
+      "required": false,
+      "default": 120,
+      "kind": "int",
+      "help": "daily bars, up to 500"
+     },
+     {
+      "name": "adjust",
+      "required": false,
+      "default": "none",
+      "kind": "enum",
+      "choices": [
+       "none",
+       "qfq",
+       "hfq"
+      ],
+      "help": "qfq: adjusted forward, hfq: adjusted backward"
+     }
+    ],
+    "financials": [
+     {
+      "name": "symbol",
+      "required": true,
+      "default": null,
+      "kind": "symbol",
+      "help": "600519 or 600519.SS, 000001.SZ, 0700.HK, AAPL"
+     },
+     {
+      "name": "years",
+      "required": false,
+      "default": 5,
+      "kind": "int",
+      "help": "1 to 12"
+     },
+     {
+      "name": "statement",
+      "required": false,
+      "default": "income",
+      "kind": "enum",
+      "choices": [
+       "income",
+       "balance",
+       "cashflow"
+      ]
+     }
+    ],
+    "indicators": [
+     {
+      "name": "symbol",
+      "required": true,
+      "default": null,
+      "kind": "symbol",
+      "help": "600519 or 600519.SS, 000001.SZ, 0700.HK, AAPL"
+     },
+     {
+      "name": "code",
+      "required": true,
+      "default": null,
+      "kind": "string",
+      "variadic": true,
+      "help": "ROE_TTM_LAST, PE_TTM_LAST ...; the command codes looks them up"
+     }
+    ],
+    "codes": [
+     {
+      "name": "text",
+      "required": true,
+      "default": null,
+      "kind": "string",
+      "help": "part of a code or of its Chinese name, such as ROE"
+     },
+     {
+      "name": "limit",
+      "required": false,
+      "default": 20,
+      "kind": "int",
+      "help": "up to 200"
+     }
+    ],
+    "announcements": [
+     {
+      "name": "symbol",
+      "required": true,
+      "default": null,
+      "kind": "symbol",
+      "help": "China or Hong Kong: 600519, 0700.HK"
+     },
+     {
+      "name": "limit",
+      "required": false,
+      "default": 20,
+      "kind": "int",
+      "help": "up to 100"
+     }
+    ],
+    "screen": [
+     {
+      "name": "where",
+      "required": true,
+      "default": null,
+      "kind": "string",
+      "help": "$ROE_TTM_LAST > 0.15 && $PE_TTM_LAST < 20"
+     },
+     {
+      "name": "limit",
+      "required": false,
+      "default": 50,
+      "kind": "int",
+      "help": "up to 200"
+     }
+    ],
+    "status": []
    }
   },
   "waqi_data.py": {

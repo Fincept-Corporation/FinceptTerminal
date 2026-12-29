@@ -93,7 +93,7 @@ https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
 | **China markets** | A-shares, Hong Kong, funds and futures through AkShare | [China A-share data](docs/guides/china-a-share-data-akshare.md) |
 | **Alternative data** | Ship tracking, satellite images, conflict and trade data | [Satellite, maritime and geopolitical data](docs/guides/satellite-maritime-geopolitical-data.md) |
 
-The data catalogue holds **204 connectors**; 145 of them need no API key.
+The data catalogue holds **205 connectors**; 144 of them work without an API key.
 
 ---
 

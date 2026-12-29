@@ -10,7 +10,7 @@ Fincept Terminal is a free Bloomberg Terminal alternative for individual investo
 |---|---|---|
 | **Price** | Free | [About $31,980 a year for one seat](https://www.koyfin.com/blog/bloomberg-terminal-cost/) (2026, reported) |
 | **Source code** | Open, AGPL-3.0 | Closed |
-| **Market data** | Your own sources: broker, exchange feeds, Yahoo Finance, 204 connectors | Licensed by Bloomberg, real-time |
+| **Market data** | Your own sources: broker, exchange feeds, Yahoo Finance, 205 connectors | Licensed by Bloomberg, real-time |
 | **AI** | 37 agents, your own LLM key or a local model | Built in |
 | **Trading** | Paper trading, live trading through your broker | Professional execution network |
 | **Extend it** | Python scripts, C++ screens, node editor, MCP | Excel add-in, API |
